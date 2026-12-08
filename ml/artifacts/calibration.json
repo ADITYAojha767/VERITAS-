@@ -1,0 +1,8 @@
+{
+  "temperature": 0.9399,
+  "calibrated_threshold": 0.511558,
+  "default_threshold": 0.5,
+  "best_epoch": 5,
+  "feature_dim": 60,
+  "time_frames": 198
+}

@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VERITAS — Forensic Voice Authentication Report</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/report.css" />
+  <script defer src="/static/report.js"></script>
+</head>
+<body>
+  <!-- Screen-Only Utility Action Bar (hidden when printing) -->
+  <div class="report-toolbar no-print" role="region" aria-label="Report Controls">
+    <div class="toolbar-inner">
+      <div class="toolbar-left">
+        <a href="/" class="tb-btn tb-btn-ghost">← Back to Live Console</a>
+        <span class="toolbar-status" id="toolbar-source-badge">Previewing Demo Payload</span>
+      </div>
+      <div class="toolbar-right">
+        <input type="file" id="json-upload-input" accept=".json,application/json" hidden />
+        <button type="button" id="btn-load-demo" class="tb-btn tb-btn-ghost">Load Demo Data</button>
+        <button type="button" id="btn-load-json" class="tb-btn tb-btn-ghost">Load Report JSON</button>
+        <button type="button" id="btn-download-pdf" class="tb-btn tb-btn-secondary">Export PDF</button>
+        <button type="button" id="btn-print-report" class="tb-btn tb-btn-primary">Print / Save PDF</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Print-Ready A4 Document Container -->
+  <main class="report-sheet" id="report-root">
+    <!-- Top Header Bar -->
+    <header class="report-header">
+      <div class="header-brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+            <path d="M12 2.5L4.5 5.75V10.5H6.75" stroke="#0f172a" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" />
+            <path d="M17.25 10.5H19.5V5.75L12 2.5" stroke="#0f172a" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" />
+            <path d="M4.5 12.5C4.8 17.1 7.9 20.9 12 22.2C16.1 20.9 19.2 17.1 19.5 12.5H17.25" stroke="#0f172a" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" />
+            <line x1="8" y1="10" x2="8" y2="14" stroke="#dc2626" stroke-width="1.8" stroke-linecap="round" />
+            <line x1="12" y1="6.5" x2="12" y2="17.5" stroke="#0f172a" stroke-width="1.9" stroke-linecap="round" />
+            <line x1="16" y1="10" x2="16" y2="14" stroke="#dc2626" stroke-width="1.8" stroke-linecap="round" />
+          </svg>
+        </div>
+        <div class="brand-titles">
+          <div class="brand-title-row">
+            <h1>VERITAS</h1>
+            <span class="doc-class-tag">FORENSIC AUDIT</span>
+          </div>
+          <p class="report-subtitle">Forensic Voice Authentication Report</p>
+        </div>
+      </div>
+
+      <dl class="header-meta-grid">
+        <div class="header-meta-row">
+          <dt>Generated</dt>
+          <dd class="mono" id="hdr-timestamp">—</dd>
+        </div>
+        <div class="header-meta-row">
+          <dt>Source Audio</dt>
+          <dd class="mono" id="hdr-source">—</dd>
+        </div>
+        <div class="header-meta-row">
+          <dt>Stream Spec</dt>
+          <dd class="mono" id="hdr-audio-spec">—</dd>
+        </div>
+        <div class="header-meta-row">
+          <dt>Model Artifact</dt>
+          <dd class="mono" id="hdr-model">—</dd>
+        </div>
+      </dl>
+    </header>
+
+    <!-- Executive Verdict Card -->
+    <section class="verdict-card" id="verdict-card" data-verdict="spoof" aria-labelledby="verdict-label">
+      <div class="verdict-banner-top">
+        <div class="verdict-left">
+          <span class="eyebrow">Final Forensic Verdict</span>
+          <div class="verdict-headline-row">
+            <span class="verdict-pill" id="verdict-badge">SYNTHETIC SPOOF</span>
+            <span class="verdict-subnote" id="verdict-subnote">Calibrated acoustic &amp; spectral-phase evidence exceeds operating threshold τ</span>
+          </div>
+        </div>
+        <div class="verdict-score-block">
+          <span class="eyebrow">Overall Risk Score</span>
+          <div class="verdict-score-value tabular" id="verdict-score">98.6%</div>
+        </div>
+      </div>
+
+      <div class="kpi-strip">
+        <div class="kpi-card">
+          <span class="kpi-label" id="kpi-llr-label">Trimmed Mean LLR (T=0.94)</span>
+          <strong class="kpi-value mono tabular" id="kpi-llr">—</strong>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Trimmed P_spoof</span>
+          <strong class="kpi-value mono tabular" id="kpi-trimmed-p">—</strong>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Active / Gated Windows</span>
+          <strong class="kpi-value mono tabular" id="kpi-windows">—</strong>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Tandem Rejected</span>
+          <strong class="kpi-value mono tabular" id="kpi-tandem">—</strong>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 1: Session Metadata & Calibration Parameters -->
+    <section class="report-section" aria-labelledby="sec1-title">
+      <div class="section-head">
+        <h2 id="sec1-title">1. Session Metadata &amp; Calibration Parameters</h2>
+        <span class="section-chip" id="sec1-cal-chip">Temperature Scaled LLR • RMS ≥ 0.008</span>
+      </div>
+      <div class="kv-grid" id="metadata-grid">
+        <div class="kv-item">
+          <span class="kv-label">Input Source</span>
+          <strong class="kv-val mono" id="meta-input-source">—</strong>
+        </div>
+        <div class="kv-item">
+          <span class="kv-label">Acoustic Band</span>
+          <strong class="kv-val" id="meta-acoustic-band">—</strong>
+        </div>
+        <div class="kv-item">
+          <span class="kv-label">Duration / Rate</span>
+          <strong class="kv-val mono tabular" id="meta-duration-rate">—</strong>
+        </div>
+        <div class="kv-item">
+          <span class="kv-label">Window / Hop</span>
+          <strong class="kv-val mono tabular" id="meta-window-hop">—</strong>
+        </div>
+        <div class="kv-item">
+          <span class="kv-label">Model Backend</span>
+          <strong class="kv-val mono" id="meta-model-backend">—</strong>
+        </div>
+        <div class="kv-item">
+          <span class="kv-label">Silence Gate</span>
+          <strong class="kv-val mono tabular" id="meta-silence-gate">—</strong>
+        </div>
+        <div class="kv-item">
+          <span class="kv-label">Operating Threshold</span>
+          <strong class="kv-val mono tabular" id="meta-threshold">—</strong>
+        </div>
+        <div class="kv-item">
+          <span class="kv-label">Verdict Engine</span>
+          <strong class="kv-val mono" id="meta-verdict-engine">—</strong>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 2: Timeline & Time-Frequency Saliency Visuals -->
+    <section class="report-section" aria-labelledby="sec2-title">
+      <div class="section-head">
+        <h2 id="sec2-title">2. Timeline &amp; Time-Frequency Saliency Visuals</h2>
+        <span class="section-chip" id="sec2-band-chip">Full-Call Trajectory &amp; Attribution Map</span>
+      </div>
+      <div class="visuals-stack">
+        <figure class="visual-card">
+          <figcaption class="visual-caption">
+            <span class="visual-title">Full-Call Risk Trajectory</span>
+            <span class="visual-meta mono tabular" id="traj-caption-meta">0.0s to end of audio • dashed line marks operating threshold τ</span>
+          </figcaption>
+          <div class="visual-frame">
+            <img id="timeline-img" class="visual-img" alt="Full-call risk score trajectory chart" hidden />
+            <canvas id="timeline-fallback-canvas" width="920" height="230" class="visual-canvas"></canvas>
+          </div>
+        </figure>
+
+        <figure class="visual-card">
+          <figcaption class="visual-caption">
+            <span class="visual-title">Time-Frequency Saliency Heatmap</span>
+            <span class="visual-meta mono" id="heatmap-caption-meta">LFCC / CQCC / Phase MGD Grad-CAM band attribution across active 2.0s window</span>
+          </figcaption>
+          <div class="visual-frame">
+            <img id="heatmap-img" class="visual-img" alt="Time-frequency saliency heatmap" hidden />
+            <canvas id="heatmap-fallback-canvas" width="920" height="250" class="visual-canvas"></canvas>
+          </div>
+        </figure>
+      </div>
+    </section>
+
+    <!-- Section 3: Layer 1 Acoustic & Phase Window Analysis -->
+    <section class="report-section" aria-labelledby="sec3-title">
+      <div class="section-head">
+        <h2 id="sec3-title">3. Layer 1 Acoustic &amp; Phase Window Analysis</h2>
+        <span class="section-chip mono tabular" id="sec3-latency-chip">Avg Latency: — ms</span>
+      </div>
+      <div class="table-wrap">
+        <table class="forensic-table" id="l1-window-table">
+          <thead>
+            <tr>
+              <th scope="col" class="num">Win</th>
+              <th scope="col" class="num">Time (s)</th>
+              <th scope="col" class="num">RMS</th>
+              <th scope="col" class="num">LLR</th>
+              <th scope="col" class="num">L1 P_spoof</th>
+              <th scope="col" class="num">EMA P_spoof</th>
+              <th scope="col" class="num">Fused</th>
+              <th scope="col" class="center">Label</th>
+              <th scope="col" class="num">Lat (ms)</th>
+            </tr>
+          </thead>
+          <tbody id="l1-table-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Section 4: Layer 2 Prosody & Pitch-Jitter Telemetry -->
+    <section class="report-section" aria-labelledby="sec4-title">
+      <div class="section-head">
+        <h2 id="sec4-title">4. Layer 2 Prosody &amp; Pitch-Jitter Telemetry</h2>
+        <div class="l2-head-badges">
+          <span class="l2-risk-chip tabular" id="l2-prosody-risk-chip">Prosody Risk: —</span>
+          <span class="obs-badge" id="l2-obs-badge">normal_variation</span>
+        </div>
+      </div>
+      <div class="prosody-cards-grid">
+        <div class="metric-card">
+          <span class="metric-card-label">F0 Mean / Std</span>
+          <strong class="metric-card-val mono tabular" id="l2-f0-mean-std">—</strong>
+          <span class="metric-card-sub">Fundamental pitch center ± dispersion</span>
+        </div>
+        <div class="metric-card">
+          <span class="metric-card-label">Rolling F0 Std</span>
+          <strong class="metric-card-val mono tabular" id="l2-rolling-f0">—</strong>
+          <span class="metric-card-sub">Cross-window pitch contour variability</span>
+        </div>
+        <div class="metric-card">
+          <span class="metric-card-label">Syllable Rate</span>
+          <strong class="metric-card-val mono tabular" id="l2-syllable-rate">—</strong>
+          <span class="metric-card-sub">Envelope modulation cadence</span>
+        </div>
+        <div class="metric-card">
+          <span class="metric-card-label">Energy CV</span>
+          <strong class="metric-card-val mono tabular" id="l2-energy-cv">—</strong>
+          <span class="metric-card-sub">RMS amplitude coefficient of variation</span>
+        </div>
+        <div class="metric-card">
+          <span class="metric-card-label">Pause Regularity</span>
+          <strong class="metric-card-val mono tabular" id="l2-pause-reg">—</strong>
+          <span class="metric-card-sub">Inter-syllabic silence spacing variance</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 5: Layer 3 Active Challenge-Response Verification -->
+    <section class="report-section" aria-labelledby="sec5-title">
+      <div class="section-head">
+        <h2 id="sec5-title">5. Layer 3 Active Challenge-Response Verification</h2>
+        <span class="section-chip" id="l3-status-chip">Passive Analysis</span>
+      </div>
+      <div class="callout-card" id="l3-callout-card" data-state="passive">
+        <div class="callout-icon" aria-hidden="true">i</div>
+        <div class="callout-body">
+          <strong class="callout-title" id="l3-callout-title">Layer 3 Active Challenge-Response Not Executed</strong>
+          <p class="callout-desc" id="l3-callout-desc">
+            Passive forensic audit was performed on the provided audio stream without issuing a live spoken passphrase prompt. To verify live human presence against replay or interactive cloning attacks, issue and record a Layer 3 challenge from the dashboard.
+          </p>
+          <dl class="l3-executed-details" id="l3-executed-details" hidden>
+            <div>
+              <dt>Challenge ID</dt>
+              <dd class="mono" id="l3-detail-id">—</dd>
+            </div>
+            <div>
+              <dt>Prompt Phrase</dt>
+              <dd class="mono" id="l3-detail-phrase">—</dd>
+            </div>
+            <div>
+              <dt>Verification / Confidence</dt>
+              <dd class="mono tabular" id="l3-detail-result">—</dd>
+            </div>
+            <div>
+              <dt>Decision Notes</dt>
+              <dd class="mono" id="l3-detail-notes">—</dd>
+            </div>
+          </dl>
+        </div>
+      </div>
+    </section>
+
+    <!-- Document Footer -->
+    <footer class="report-footer">
+      <span>VERITAS Voice Authentication Architecture • LCNN-ResNet INT8 ONNX</span>
+      <span class="mono" id="footer-doc-id">Audit Document • Calibrated LLR Pipeline</span>
+    </footer>
+  </main>
+</body>
+</html>

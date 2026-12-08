@@ -1,0 +1,12 @@
+numpy
+scipy
+soundfile
+librosa
+torchaudio
+spafe
+fastapi
+uvicorn[standard]
+websockets
+onnx
+onnxruntime
+fpdf2

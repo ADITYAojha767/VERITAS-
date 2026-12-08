@@ -1,0 +1,79 @@
+# Environments & Python caches
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# Secrets, environment configs & keys
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+
+# Local datasets, manifests, sample lists & feature caches
+data/
+datasets/
+prepared_dataset/
+feature_cache/
+eval_synth_clips/
+eval_coqui_clips/
+eval_*_clips/
+voice_notes/
+call_recordings/
+private_audio/
+*manifest*.csv
+*manifest*.jsonl
+rejected.csv
+audit_label_map*.jsonl
+dataset_summary.json
+balanced_summary.json
+*.npz
+*.npy
+
+# Raw & temporary audio files + archives
+*.wav
+*.mp3
+*.flac
+*.ogg
+*.m4a
+*.webm
+*.aac
+*.opus
+*.tar.gz
+*.tgz
+*.zip
+
+# Training runs, private/heavy checkpoints & intermediate exports
+# (Keeps lightweight ml/artifacts/veritas_model_int8.onnx, calibration.json, evaluation_report.json)
+training_*/
+**/checkpoints/
+ml/artifacts/onnx/
+ml/artifacts/veritas_model.onnx
+*.pt
+*.pth
+*last_checkpoint.pt
+*.ckpt
+*.safetensors
+ml/artifacts/stress_report.json
+
+# Temporary uploads, logs & runtime files
+uploads/
+tmp/
+temp/
+*.tmp
+*.log
+*.pid
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

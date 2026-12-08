@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VERITAS — Voice Authentication &amp; Spoof Detection</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;family=Plus+Jakarta+Sans:wght@500;600;700&amp;display=swap" rel="stylesheet" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("veritas-theme");
+        if (saved === "light" || saved === "dark") {
+          document.documentElement.setAttribute("data-theme", saved);
+        }
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script defer src="https://unpkg.com/wavesurfer.js@7/dist/wavesurfer.min.js"></script>
+  <script defer src="/static/app.js"></script>
+</head>
+<body>
+  <div class="page-frame">
+    <!-- Classic 3-Zone Top Navigation Bar -->
+    <header class="topbar veritas-header-depth">
+      <div class="header-inner">
+        <!-- Left Zone: Brand Lockup -->
+        <div class="header-left">
+          <div class="veritas-brand-badge" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <path d="M12 2.5L4.5 5.75V10.5H6.75" stroke="#E2C275" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"></path>
+              <path d="M17.25 10.5H19.5V5.75L12 2.5" stroke="#E2C275" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"></path>
+              <path d="M4.5 12.5C4.8 17.1 7.9 20.9 12 22.2C16.1 20.9 19.2 17.1 19.5 12.5H17.25" stroke="#E2C275" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"></path>
+              <path d="M4.5 12.5H6.75" stroke="#E2C275" stroke-width="1.85" stroke-linecap="round"></path>
+              <line x1="7.5" y1="10.25" x2="7.5" y2="13.75" stroke="#E2C275" stroke-width="1.75" stroke-linecap="round"></line>
+              <line x1="9.75" y1="8.25" x2="9.75" y2="15.75" stroke="#E2C275" stroke-width="1.75" stroke-linecap="round"></line>
+              <line x1="12" y1="6.5" x2="12" y2="17.5" stroke="#E2C275" stroke-width="1.85" stroke-linecap="round"></line>
+              <line x1="14.25" y1="8.25" x2="14.25" y2="15.75" stroke="#E2C275" stroke-width="1.75" stroke-linecap="round"></line>
+              <line x1="16.5" y1="10.25" x2="16.5" y2="13.75" stroke="#E2C275" stroke-width="1.75" stroke-linecap="round"></line>
+            </svg>
+          </div>
+          <div class="brand-copy">
+            <h1>VERITAS</h1>
+            <span class="brand-badge-pill">INT8 ONNX</span>
+          </div>
+        </div>
+
+        <!-- Center Zone: Unified Stream Status & Level Pill -->
+        <div class="header-center">
+          <div class="health-pill" id="health-pill">
+            <span class="dot" id="health-dot"></span>
+            <span id="health-text" class="health-text">Connecting...</span>
+            <div class="header-level-track" role="meter" aria-label="Audio Input Level" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+              <div class="header-level-fill" id="header-level-fill"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right Zone: Primary Controls -->
+        <div class="header-right">
+          <label class="toggle-wrap header-telephony" for="toggle-telephony" title="Apply 300–3400 Hz Telephony Bandpass">
+            <input type="checkbox" id="toggle-telephony" />
+            <span class="toggle-slider"></span>
+            <span class="toggle-label">300–3400 Hz</span>
+          </label>
+
+          <button id="btn-thresholds-toggle" class="btn btn-secondary btn-sm veritas-pressable" type="button" aria-expanded="false" aria-controls="calibration-drawer">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="4" y1="21" x2="4" y2="14"></line><line x1="4" y1="10" x2="4" y2="3"></line>
+              <line x1="12" y1="21" x2="12" y2="12"></line><line x1="12" y1="8" x2="12" y2="3"></line>
+              <line x1="20" y1="21" x2="20" y2="16"></line><line x1="20" y1="12" x2="20" y2="3"></line>
+              <line x1="1" y1="14" x2="7" y2="14"></line><line x1="9" y1="8" x2="15" y2="8"></line>
+              <line x1="17" y1="16" x2="23" y2="16"></line>
+            </svg>
+            <span>Thresholds</span>
+          </button>
+
+          <button id="theme-toggle-btn" class="btn-icon veritas-pressable" type="button" aria-label="Toggle Light or Dark Mode" aria-pressed="true" title="Switch Light / Dark Mode">
+            <svg id="theme-icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+            </svg>
+            <svg id="theme-icon-moon" class="is-hidden" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+            </svg>
+          </button>
+
+          <a id="btn-open-report" class="btn btn-secondary btn-sm veritas-pressable" href="/report" target="_blank" rel="noopener noreferrer" title="Open Print-Ready Forensic Report View">
+            <span>Print View</span>
+          </a>
+
+          <button id="btn-export-report" class="btn btn-primary btn-sm veritas-pressable" type="button" disabled>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+              <polyline points="14 2 14 8 20 8"></polyline>
+              <line x1="12" y1="18" x2="12" y2="12"></line>
+              <polyline points="9 15 12 18 15 15"></polyline>
+            </svg>
+            <span>Export Forensic Report</span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main class="app-shell">
+      <!-- Input Capture Bar -->
+      <section class="card control-bar">
+        <div class="controls-left">
+          <button id="btn-mic" class="btn btn-primary veritas-pressable" type="button">Start Live Microphone</button>
+          <button id="btn-reset" class="btn btn-ghost veritas-pressable" type="button">Clear Session</button>
+        </div>
+        <p class="controls-hint">Real-time acoustic &amp; prosody voice verification</p>
+      </section>
+
+      <!-- Overall Verdict Summary -->
+      <section class="card verdict-banner" id="verdict-banner" data-status="standby">
+        <div class="verdict-main">
+          <span class="verdict-eyebrow">Overall Session Assessment</span>
+          <div class="verdict-row">
+            <span class="status-badge" id="overall-badge">Standby</span>
+            <span class="verdict-score" id="overall-score">—</span>
+          </div>
+          <p class="verdict-note" id="explain-summary">
+            Record live audio or upload a clip to verify voice authenticity.
+          </p>
+        </div>
+        <div class="verdict-meta">
+          <div class="verdict-pills">
+            <span class="meta-pill" id="meta-channel">Wideband 0–8 kHz</span>
+            <span class="meta-pill" id="meta-windows">0 windows</span>
+            <span class="meta-pill" id="meta-top-bands">—</span>
+          </div>
+          <div class="verdict-actions">
+            <button id="btn-copy-summary" class="btn btn-secondary btn-sm veritas-pressable" type="button" disabled>Copy Summary</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Collapsible Calibration & Thresholds Drawer -->
+      <details class="card calibration-drawer veritas-3d-popover" id="calibration-drawer">
+        <summary class="calibration-summary">
+          <span class="calibration-title" id="calibration-title">Calibration &amp; Thresholds</span>
+          <div class="calibration-pills" id="calibration-pill">
+            <span class="cal-pill" id="cal-pill-thr">Threshold 0.512</span>
+            <span class="cal-pill" id="cal-pill-ema">EMA 3</span>
+            <span class="cal-pill" id="cal-pill-trim">20% Trimmed LLR</span>
+          </div>
+        </summary>
+        <div class="calibration-grid">
+          <label class="slider-control" for="slider-threshold">
+            <div class="slider-head">
+              <span>Spoof Alert Threshold</span>
+              <strong id="val-threshold">0.512</strong>
+            </div>
+            <input id="slider-threshold" type="range" min="0.30" max="0.90" step="0.005" value="0.512" />
+            <span class="slider-hint" id="threshold-hint">&lt;0.39 Genuine · 0.39–0.512 Suspicious · &gt;0.512 Spoof</span>
+          </label>
+
+          <label class="slider-control" for="slider-smoothing">
+            <div class="slider-head">
+              <span>EMA Smoothing</span>
+              <strong id="val-smoothing">3 windows</strong>
+            </div>
+            <input id="slider-smoothing" type="range" min="1" max="5" step="1" value="3" />
+            <span class="slider-hint">Window smoothing across active speech</span>
+          </label>
+
+          <div class="calibration-reset-wrap">
+            <button id="btn-reset-calibration" class="btn btn-ghost btn-sm veritas-pressable" type="button">Reset Defaults</button>
+          </div>
+        </div>
+      </details>
+
+      <!-- Drag-and-Drop Audio File Upload & Audit -->
+      <section class="card upload-dropzone" id="upload-dropzone" tabindex="0">
+        <div class="upload-copy">
+          <strong>Upload or Drop Audio File</strong>
+          <span class="card-sub">WAV, MP3, OGG, M4A, WebM (16 kHz mono)</span>
+        </div>
+        <div class="upload-actions">
+          <input type="file" id="file-upload-input" accept=".wav,.mp3,.ogg,.m4a,.webm" hidden />
+          <button id="btn-upload-file" class="btn btn-secondary btn-sm veritas-pressable" type="button">Upload Audio File</button>
+        </div>
+      </section>
+
+      <!-- Live Visualizations -->
+      <section class="viz-grid">
+        <article class="card viz-card">
+          <div class="card-header">
+            <h2>Audio Waveform</h2>
+            <span class="chip" id="waveform-source">Idle</span>
+          </div>
+
+          <div class="capture-telemetry" id="capture-telemetry">
+            <div class="telemetry-item">
+              <span class="telemetry-label">Duration</span>
+              <strong id="telemetry-duration">00:00.0</strong>
+            </div>
+            <div class="telemetry-item">
+              <span class="telemetry-label">Chunks</span>
+              <strong id="telemetry-chunks">0</strong>
+            </div>
+            <div class="telemetry-item">
+              <span class="telemetry-label">Window</span>
+              <strong id="telemetry-window">—</strong>
+            </div>
+            <div class="telemetry-item level-item">
+              <div class="level-head">
+                <span class="telemetry-label">Input Level</span>
+                <span class="status-badge neutral level-badge" id="level-status-badge">Idle</span>
+              </div>
+              <div class="level-track" aria-label="Audio input level">
+                <div class="level-fill" id="level-meter-fill"></div>
+              </div>
+            </div>
+          </div>
+
+          <div id="wavesurfer-box" class="wavesurfer-box"></div>
+          <canvas id="waveform-canvas" class="viz-canvas viz-seekable" width="640" height="152"></canvas>
+
+          <div id="audio-player-bar" class="audio-player-bar">
+            <audio id="recorded-audio-player" class="audio-player" controls></audio>
+            <div class="audio-player-actions">
+              <button id="btn-play-pause" class="btn btn-primary btn-sm veritas-pressable" type="button" disabled title="Shortcut: Spacebar">Play Recorded Audio</button>
+              <button id="btn-reanalyze" class="btn btn-secondary btn-sm veritas-pressable" type="button" disabled>Re-Analyze Recorded Clip</button>
+              <a id="btn-download-wav" class="btn btn-ghost btn-sm is-disabled veritas-pressable" href="#" download="veritas_capture.wav" aria-disabled="true">Download WAV</a>
+            </div>
+          </div>
+        </article>
+
+        <article class="card viz-card">
+          <div class="card-header timeline-header">
+            <h2>Risk Score Timeline</h2>
+            <div class="timeline-legend" id="timeline-legend" aria-label="Classification Bands">
+              <span class="legend-pill genuine"><span class="legend-dot" aria-hidden="true"></span><span>Genuine</span></span>
+              <span class="legend-pill suspicious"><span class="legend-dot" aria-hidden="true"></span><span>Suspicious</span></span>
+              <span class="legend-pill spoof"><span class="legend-dot" aria-hidden="true"></span><span>Spoof</span></span>
+            </div>
+          </div>
+          <div class="timeline-canvas-wrap">
+            <canvas id="timeline-canvas" class="viz-canvas viz-seekable" width="640" height="186"></canvas>
+            <div id="timeline-tooltip" class="timeline-tooltip" role="tooltip" hidden></div>
+          </div>
+        </article>
+      </section>
+
+      <!-- Saliency Heatmap -->
+      <section class="card heatmap-card">
+        <div class="card-header">
+          <div class="min-w-0">
+            <h2>Time-Frequency Saliency Heatmap</h2>
+            <p class="card-sub">Spectral and phase regions driving the attribution score</p>
+          </div>
+          <div class="domain-bars" id="domain-bars">
+            <span class="domain-pill">LFCC <strong id="dom-lfcc">—</strong></span>
+            <span class="domain-pill">CQCC <strong id="dom-cqcc">—</strong></span>
+            <span class="domain-pill">Phase <strong id="dom-mgd">—</strong></span>
+            <span class="chip" id="explain-method">—</span>
+          </div>
+        </div>
+        <canvas id="heatmap-canvas" class="heatmap-canvas" width="960" height="220"></canvas>
+      </section>
+
+      <!-- Multi-Layer Status Cards -->
+      <section class="layers-grid">
+        <article class="card layer-card">
+          <div class="card-header">
+            <div class="min-w-0">
+              <span class="layer-tag">Layer 1</span>
+              <h3>Acoustic &amp; Phase</h3>
+            </div>
+            <span class="status-badge neutral" id="l1-badge">Waiting</span>
+          </div>
+          <div class="metric-list">
+            <div class="metric-row"><span>Spoof Probability</span><strong id="l1-risk">—</strong></div>
+            <div class="metric-row"><span id="l1-llr-label">Window LLR</span><strong id="l1-llr">—</strong></div>
+            <div class="metric-row"><span>Latency</span><strong id="l1-latency">—</strong></div>
+            <div class="metric-row"><span>Processing Split</span><strong id="l1-breakdown">—</strong></div>
+            <div class="metric-row"><span>Backend</span><strong id="l1-backend">—</strong></div>
+          </div>
+        </article>
+
+        <article class="card layer-card">
+          <div class="card-header">
+            <div class="min-w-0">
+              <span class="layer-tag">Layer 2</span>
+              <h3>Prosody Consistency</h3>
+            </div>
+            <span class="status-badge neutral" id="l2-badge">Waiting</span>
+          </div>
+          <div class="metric-list">
+            <div class="metric-row"><span>Prosody Risk</span><strong id="l2-risk">—</strong></div>
+            <div class="metric-row"><span>Pitch (F0)</span><strong id="l2-f0">—</strong></div>
+            <div class="metric-row"><span>Cadence / Pauses</span><strong id="l2-rhythm">—</strong></div>
+            <div class="metric-row"><span>Assessment</span><strong id="l2-notes">—</strong></div>
+          </div>
+        </article>
+
+        <article class="card layer-card">
+          <div class="card-header">
+            <div class="min-w-0">
+              <span class="layer-tag">Layer 3</span>
+              <h3>Active Challenge</h3>
+            </div>
+            <span class="status-badge neutral" id="l3-badge">Idle</span>
+          </div>
+          <div class="challenge-box">
+            <div class="challenge-phrase-label">Prompt Phrase</div>
+            <div class="challenge-phrase" id="challenge-phrase">Issue a challenge to verify live speech</div>
+            <div class="challenge-meta" id="challenge-meta">Ready</div>
+          </div>
+          <div class="challenge-actions">
+            <button id="btn-issue-challenge" class="btn btn-secondary btn-sm veritas-pressable" type="button">Issue Challenge</button>
+            <button id="btn-verify-mic" class="btn btn-primary btn-sm veritas-pressable" type="button" disabled>Record &amp; Verify (3.5s)</button>
+          </div>
+          <audio id="l3-audio-player" class="audio-player compact-audio" controls hidden></audio>
+          <div class="metric-list compact">
+            <div class="metric-row"><span>Result</span><strong id="l3-result">—</strong></div>
+            <div class="metric-row"><span>Confidence</span><strong id="l3-notes">—</strong></div>
+          </div>
+        </article>
+      </section>
+    </main>
+
+    <!-- 3D-Elevated Confirmation Toast -->
+    <div id="copy-toast" class="veritas-toast veritas-3d-float veritas-spring-in" role="status" aria-live="polite" hidden>
+      <span class="dot ok" aria-hidden="true"></span>
+      <span>Copied to clipboard</span>
+    </div>
+
+    <!-- Creator Credits Footer -->
+    <footer class="credits-footer">
+      <div class="footer-inner">
+        <div class="footer-left">
+          <strong class="footer-brand">VERITAS</strong>
+          <span aria-hidden="true">•</span>
+          <span>Built by <strong class="footer-author">Aditya Ojha</strong></span>
+        </div>
+        <a href="https://linkedin.com/in/aditya-ojha" target="_blank" rel="noopener noreferrer" class="footer-linkedin">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M19 3A2 2 0 0 1 21 5V19A2 2 0 0 1 19 21H5A2 2 0 0 1 3 19V5A2 2 0 0 1 5 3H19M18.5 18.5V13.2A3.26 3.26 0 0 0 15.24 9.94C14.39 9.94 13.4 10.46 12.92 11.24V10.13H10.13V18.5H12.92V13.57C12.92 12.8 13.54 12.17 14.31 12.17A1.4 1.4 0 0 1 15.71 13.57V18.5H18.5M6.88 8.56A1.68 1.68 0 0 0 8.56 6.88C8.56 5.95 7.81 5.19 6.88 5.19A1.69 1.69 0 0 0 5.19 6.88C5.19 7.81 5.95 8.56 6.88 8.56M8.27 18.5V10.13H5.5V18.5H8.27Z"></path>
+          </svg>
+          <span>linkedin.com/in/aditya-ojha</span>
+        </a>
+      </div>
+    </footer>
+  </div>
+</body>
+</html>

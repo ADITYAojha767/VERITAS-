@@ -1,0 +1,1 @@
+"""VERITAS automated tests package."""
