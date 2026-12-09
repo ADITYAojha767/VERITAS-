@@ -9,6 +9,7 @@ import os
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from collections import OrderedDict
@@ -24,7 +25,29 @@ from ml.extract_features import TARGET_SAMPLE_RATE
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_PATTERN_STORE_PATH = PROJECT_ROOT / "data" / "hard_case_patterns.json"
+DEFAULT_DOTENV_PATH = PROJECT_ROOT / ".env"
+SUPABASE_PATTERNS_TABLE = "hard_case_patterns"
 FINGERPRINT_DIM = 32
+
+
+def _load_dotenv_defaults(dotenv_path: Path = DEFAULT_DOTENV_PATH) -> None:
+    """Load key=value pairs from local .env without overriding already-set environment variables."""
+    if not dotenv_path.is_file():
+        return
+    try:
+        for raw_line in dotenv_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
+                val = val[1:-1]
+            if key:
+                os.environ.setdefault(key, val)
+    except Exception:
+        pass
 
 
 @dataclass(frozen=True)
@@ -52,6 +75,7 @@ class PatternMemoryConfig:
         max_confidence_adjustment: float | None = None,
         consensus_threshold: int | None = None,
     ) -> "PatternMemoryConfig":
+        _load_dotenv_defaults()
         raw_path = store_path or os.getenv("VERITAS_PATTERN_STORE_PATH") or DEFAULT_PATTERN_STORE_PATH
         tok = reviewer_token if reviewer_token is not None else os.getenv("VERITAS_REVIEWER_TOKEN")
         tok_clean = tok.strip() if tok and tok.strip() else None
@@ -372,21 +396,72 @@ class PatternMemoryStore:
         if excess > 0:
             self._patterns = self._patterns[excess:]
 
-    def _supabase_headers(self) -> dict[str, str]:
+    def _supabase_headers(self, prefer: str = "return=minimal") -> dict[str, str]:
         assert self.config.supabase_key
         return {
             "apikey": self.config.supabase_key,
             "Authorization": f"Bearer {self.config.supabase_key}",
             "Content-Type": "application/json",
-            "Prefer": "resolution=merge-duplicates",
+            "Prefer": prefer,
+        }
+
+    def _normalize_pattern_row(self, row: dict[str, Any]) -> dict[str, Any] | None:
+        if not isinstance(row, dict):
+            return None
+        fp = row.get("fingerprint")
+        if isinstance(fp, str):
+            try:
+                fp = json.loads(fp)
+            except Exception:
+                fp = None
+        if not isinstance(fp, list) or len(fp) != FINGERPRINT_DIM:
+            return None
+
+        traits = row.get("dominant_traits")
+        if isinstance(traits, str):
+            try:
+                traits = json.loads(traits)
+            except Exception:
+                traits = [traits] if traits else []
+        if not isinstance(traits, list):
+            traits = []
+
+        raw_score = row.get("model_score")
+        if raw_score is None:
+            raw_score = row.get("model_risk", 0.0)
+
+        analysis_id = str(row.get("analysis_id") or row.get("pattern_id") or row.get("id") or uuid.uuid4().hex[:16])
+        pattern_id = str(row.get("pattern_id") or analysis_id or row.get("id") or uuid.uuid4().hex[:12])
+        status = str(row.get("status") or "pending").lower()
+        if status not in {"active", "pending"}:
+            status = "pending"
+
+        return {
+            "pattern_id": pattern_id,
+            "analysis_id": analysis_id,
+            "created_at": str(row.get("created_at") or datetime.now(timezone.utc).isoformat()),
+            "status": status,
+            "predicted_label": str(row.get("predicted_label") or "unknown"),
+            "actual_label": str(row.get("actual_label") or "unknown"),
+            "model_score": round(float(raw_score or 0.0), 4),
+            "fingerprint": [float(x) for x in fp],
+            "dominant_traits": [str(t) for t in traits],
+            "tag": str(row.get("tag") or "hard_case"),
+            "notes": str(row.get("notes") or ""),
+            "consent": bool(row.get("consent", True)),
+            "trusted": bool(row.get("trusted", status == "active")),
+            "report_count": int(row.get("report_count") or 1),
+            "submitter_hashes": list(row.get("submitter_hashes") or []),
         }
 
     def _pull_supabase_locked(self) -> list[dict[str, Any]] | None:
         if not self.config.supabase_url or not self.config.supabase_key:
             return None
         url = (
-            f"{self.config.supabase_url}/rest/v1/veritas_patterns"
-            f"?select=*&order=created_at.desc&limit={self.config.max_patterns}"
+            f"{self.config.supabase_url}/rest/v1/{SUPABASE_PATTERNS_TABLE}"
+            f"?select=analysis_id,status,predicted_label,actual_label,model_score,"
+            f"fingerprint,dominant_traits,tag,notes,consent,created_at"
+            f"&order=created_at.desc&limit={self.config.max_patterns}"
         )
         req = urllib.request.Request(url, headers=self._supabase_headers(), method="GET")
         try:
@@ -396,29 +471,34 @@ class PatternMemoryStore:
         except Exception:
             return None
 
-    def _push_supabase_async(self, entry: dict[str, Any]) -> None:
+    def _push_supabase_async(self, entry: dict[str, Any], is_update: bool = False) -> None:
         if not self.config.supabase_url or not self.config.supabase_key:
             return
 
+        row_payload = {
+            "analysis_id": entry["analysis_id"],
+            "status": entry["status"],
+            "predicted_label": entry["predicted_label"],
+            "actual_label": entry["actual_label"],
+            "model_score": entry["model_score"],
+            "fingerprint": entry["fingerprint"],
+            "dominant_traits": entry["dominant_traits"],
+            "tag": entry["tag"],
+            "notes": entry["notes"],
+            "consent": entry["consent"],
+        }
+
         def _worker() -> None:
-            payload = json.dumps(
-                {
-                    "pattern_id": entry["pattern_id"],
-                    "created_at": entry["created_at"],
-                    "fingerprint": entry["fingerprint"],
-                    "actual_label": entry["actual_label"],
-                    "predicted_label": entry["predicted_label"],
-                    "model_risk": entry["model_risk"],
-                    "tag": entry["tag"],
-                    "notes": entry["notes"],
-                    "dominant_traits": entry["dominant_traits"],
-                    "status": entry["status"],
-                    "trusted": entry["trusted"],
-                    "report_count": entry["report_count"],
-                }
-            ).encode("utf-8")
-            url = f"{self.config.supabase_url}/rest/v1/veritas_patterns"
-            req = urllib.request.Request(url, data=payload, headers=self._supabase_headers(), method="POST")
+            data_bytes = json.dumps(row_payload).encode("utf-8")
+            base = f"{self.config.supabase_url}/rest/v1/{SUPABASE_PATTERNS_TABLE}"
+            if is_update:
+                aid_q = urllib.parse.quote(str(entry["analysis_id"]), safe="")
+                url = f"{base}?analysis_id=eq.{aid_q}"
+                method = "PATCH"
+            else:
+                url = base
+                method = "POST"
+            req = urllib.request.Request(url, data=data_bytes, headers=self._supabase_headers(), method=method)
             try:
                 with urllib.request.urlopen(req, timeout=4.0):
                     pass
@@ -437,28 +517,26 @@ class PatternMemoryStore:
                         self._accurate_confirmations = int(data.get("accurate_confirmations", 0))
                         raw_p = data.get("patterns", [])
                         if isinstance(raw_p, list):
-                            local_patterns = raw_p
+                            for item in raw_p:
+                                norm = self._normalize_pattern_row(item)
+                                if norm is not None:
+                                    local_patterns.append(norm)
                 except Exception:
                     local_patterns = []
 
             remote = self._pull_supabase_locked()
             if remote is not None:
                 merged: dict[str, dict[str, Any]] = {
-                    str(p.get("pattern_id")): p for p in local_patterns if isinstance(p, dict) and p.get("pattern_id")
+                    p["analysis_id"]: p for p in local_patterns
                 }
                 for row in remote:
-                    if isinstance(row, dict) and row.get("pattern_id"):
-                        merged[str(row["pattern_id"])] = row
+                    norm = self._normalize_pattern_row(row)
+                    if norm is not None:
+                        merged[norm["analysis_id"]] = norm
                 self._patterns = list(merged.values())
             else:
                 self._patterns = local_patterns
 
-            self._patterns = [
-                p for p in self._patterns
-                if isinstance(p, dict)
-                and isinstance(p.get("fingerprint"), list)
-                and len(p["fingerprint"]) == FINGERPRINT_DIM
-            ]
             self._prune_patterns_locked()
 
     def _save_locked(self) -> None:
@@ -690,32 +768,38 @@ class PatternMemoryStore:
                     matched_existing["status"] = "active"
                 if clean_notes:
                     matched_existing["notes"] = clean_notes
+                matched_existing["consent"] = True
                 saved_entry = matched_existing
+                is_update = True
             else:
                 saved_entry = {
                     "pattern_id": uuid.uuid4().hex[:12],
+                    "analysis_id": entry.analysis_id,
                     "created_at": datetime.now(timezone.utc).isoformat(),
                     "fingerprint": list(entry.fingerprint),
                     "actual_label": actual_label,
                     "predicted_label": entry.predicted_label,
-                    "model_risk": round(entry.model_risk, 4),
+                    "model_score": round(entry.model_risk, 4),
                     "tag": clean_tag,
                     "notes": clean_notes,
                     "dominant_traits": list(entry.traits),
                     "status": "active" if is_trusted else "pending",
+                    "consent": True,
                     "trusted": bool(is_trusted),
                     "report_count": 1,
                     "submitter_hashes": [client_hash],
                 }
                 self._patterns.append(saved_entry)
                 self._prune_patterns_locked()
+                is_update = False
 
             self._save_locked()
-            self._push_supabase_async(saved_entry)
+            self._push_supabase_async(saved_entry, is_update=is_update)
 
         return {
             "saved": True,
             "pattern_id": saved_entry["pattern_id"],
+            "analysis_id": saved_entry["analysis_id"],
             "status": saved_entry["status"],
             "trusted": bool(saved_entry["trusted"]),
             "report_count": int(saved_entry["report_count"]),

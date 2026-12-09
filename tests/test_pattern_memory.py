@@ -208,6 +208,109 @@ class TestPatternMemoryUnit(unittest.TestCase):
                 )
             self.assertLessEqual(store.stats()["total_patterns"], 3)
 
+    def test_supabase_hard_case_patterns_schema_and_sync(self) -> None:
+        from unittest import mock
+
+        captured_reqs: list[tuple[str, str, dict | None]] = []
+
+        class _FakeResp:
+            def __init__(self, body: bytes):
+                self._body = body
+
+            def read(self) -> bytes:
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        def _fake_urlopen(req, timeout=4.0):
+            body = json.loads(req.data.decode("utf-8")) if req.data else None
+            captured_reqs.append((req.get_method(), req.full_url, body))
+            if req.get_method() == "GET":
+                return _FakeResp(
+                    json.dumps(
+                        [
+                            {
+                                "analysis_id": "remote_aid_001",
+                                "status": "active",
+                                "predicted_label": "real",
+                                "actual_label": "spoof",
+                                "model_score": 0.42,
+                                "fingerprint": [round(1.0 / np.sqrt(FINGERPRINT_DIM), 5)] * FINGERPRINT_DIM,
+                                "dominant_traits": ["vocoder high-band roll-off"],
+                                "tag": "tts_clone",
+                                "notes": "Synced from Supabase",
+                                "consent": True,
+                            }
+                        ]
+                    ).encode("utf-8")
+                )
+            return _FakeResp(b"")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = PatternMemoryConfig(
+                store_path=Path(tmpdir) / "patterns.json",
+                reviewer_token="rev-tok",
+                supabase_url="https://example.supabase.co",
+                supabase_key="service-role-key",
+            )
+            with mock.patch("backend.pattern_memory.urllib.request.urlopen", side_effect=_fake_urlopen):
+                store = PatternMemoryStore(cfg)
+                self.assertEqual(store.stats()["active_patterns"], 1)
+                self.assertTrue(captured_reqs[0][1].startswith("https://example.supabase.co/rest/v1/hard_case_patterns"))
+
+                fp = [0.0] * FINGERPRINT_DIM
+                fp[0] = 1.0
+                aid = store.cache_analysis(
+                    fingerprint=fp,
+                    traits=["low pitch jitter"],
+                    predicted_label="real",
+                    model_risk=0.31,
+                    adjusted_risk=0.31,
+                    llr=0.8,
+                )
+                store.record_feedback(
+                    analysis_id=aid,
+                    accurate=False,
+                    actual_label="spoof",
+                    tag="tts_clone",
+                    notes="Schema check",
+                    consent=True,
+                    reviewer_token="rev-tok",
+                )
+                # Allow daemon sync thread a moment to call mocked urlopen
+                for _ in range(20):
+                    if any(m == "POST" for m, _u, _b in captured_reqs):
+                        break
+                    time.sleep(0.05)
+
+                posts = [(u, b) for m, u, b in captured_reqs if m == "POST"]
+                self.assertEqual(len(posts), 1)
+                post_url, post_body = posts[0]
+                self.assertEqual(post_url, "https://example.supabase.co/rest/v1/hard_case_patterns")
+                self.assertEqual(
+                    set(post_body.keys()),
+                    {
+                        "analysis_id",
+                        "status",
+                        "predicted_label",
+                        "actual_label",
+                        "model_score",
+                        "fingerprint",
+                        "dominant_traits",
+                        "tag",
+                        "notes",
+                        "consent",
+                    },
+                )
+                self.assertEqual(post_body["analysis_id"], aid)
+                self.assertEqual(post_body["status"], "active")
+                self.assertEqual(post_body["model_score"], 0.31)
+                self.assertTrue(post_body["consent"])
+
 
 class TestPatternMemoryIntegration(unittest.TestCase):
     def test_feedback_stats_score_and_ws_flow(self) -> None:
