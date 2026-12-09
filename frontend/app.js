@@ -8,7 +8,7 @@ const SILENCE_RMS_THRESHOLD = 0.008; // -42 dBFS active speech gate
 const DEFAULT_TEMPERATURE = 0.9399;
 const MAX_CAPTURE_SECONDS = 60;
 const MAX_CAPTURE_SAMPLES = SAMPLE_RATE * MAX_CAPTURE_SECONDS;
-const MAX_UPLOAD_SECONDS = 120;
+const MAX_UPLOAD_SECONDS = 60;
 const DEFAULT_THRESHOLD = 0.511558;
 const DEFAULT_SMOOTHING = 3; // 3-window EMA in LLR space
 const TRIM_FRACTION = 0.20; // 20% Trimmed Mean LLR matching evaluation/backend
@@ -19,7 +19,7 @@ const TANDEM_L1_REJECT = 0.88;
 const TANDEM_CONSECUTIVE_MIN = 0.78;
 const TANDEM_CONSECUTIVE_WINDOWS = 2;
 const CALIBRATED_GENUINE_MARGIN = 0.125;
-const MAX_UPLOAD_BYTES = 15 * 1024 * 1024;
+const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 
 function sanitizeDisplayText(value, fallback = "", maxLen = 120) {
   let text = String(value ?? "");
@@ -93,9 +93,11 @@ const state = {
   lastChallengeResult: null,
   lastHeatmapPayload: null,
   currentAnalysisId: null,
+  currentAnalysisSummary: null,
   latestPatternMatch: null,
   selectedActualLabel: null,
   feedbackSubmitted: false,
+  analysisInFlight: false,
   toastTimer: null,
 };
 
@@ -156,6 +158,7 @@ const els = {
   uploadDropzone: document.getElementById("upload-dropzone"),
   fileUploadInput: document.getElementById("file-upload-input"),
   btnUploadFile: document.getElementById("btn-upload-file"),
+  uploadErrorBanner: document.getElementById("upload-error-banner"),
   waveformSource: document.getElementById("waveform-source"),
   telemetryDuration: document.getElementById("telemetry-duration"),
   telemetryChunks: document.getElementById("telemetry-chunks"),
@@ -470,6 +473,7 @@ async function submitVerdictFeedback({ accurate }) {
     notes: accurate ? null : (els.feedbackNotes ? els.feedbackNotes.value.trim() : ""),
     consent: accurate ? false : Boolean(els.feedbackConsent && els.feedbackConsent.checked),
     reviewer_token: tokenVal || null,
+    acoustic_summary: state.currentAnalysisSummary || null,
   };
 
   try {
@@ -520,6 +524,29 @@ async function submitVerdictFeedback({ accurate }) {
   }
 }
 
+function setUploadError(message) {
+  if (!els.uploadErrorBanner) return;
+  const clean = sanitizeDisplayText(message, "Upload rejected.", 220);
+  els.uploadErrorBanner.textContent = clean;
+  els.uploadErrorBanner.hidden = false;
+}
+
+function clearUploadError() {
+  if (!els.uploadErrorBanner) return;
+  els.uploadErrorBanner.hidden = true;
+  els.uploadErrorBanner.textContent = "";
+}
+
+function setAnalysisProgress(label, pct = null, status = "ok") {
+  setConnectionStatus(status, label);
+  if (els.headerLevelFill && pct !== null && Number.isFinite(pct)) {
+    const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+    els.headerLevelFill.style.width = `${clamped}%`;
+    els.headerLevelFill.style.backgroundColor =
+      status === "error" ? "var(--high-risk)" : "var(--trusted)";
+  }
+}
+
 function setConnectionStatus(status, label) {
   if (!els.healthDot || !els.healthText) return;
   if (status === "ok") {
@@ -531,6 +558,9 @@ function setConnectionStatus(status, label) {
   } else {
     els.healthDot.className = "dot error";
     els.healthText.textContent = label || "Server offline";
+    if (els.headerLevelFill) {
+      els.headerLevelFill.style.width = "0%";
+    }
   }
 }
 
@@ -713,6 +743,13 @@ function handleServerMessage(msg) {
     return;
   }
   if (msg.type === "demo_replay_complete") {
+    if (state.healthReady) {
+      setAnalysisProgress(
+        `Ready · Complete (${state.windowsAnalyzed} ${state.windowsAnalyzed === 1 ? "win" : "wins"})`,
+        100,
+        "ok"
+      );
+    }
     return;
   }
   if (msg.type === "analysis_result") {
@@ -968,6 +1005,7 @@ function updateDashboard(msg) {
   state.windowsAnalyzed += 1;
   if (msg.analysis_id) {
     state.currentAnalysisId = String(msg.analysis_id);
+    state.currentAnalysisSummary = msg.analysis_summary || null;
     if (els.feedbackCard && !state.feedbackSubmitted) {
       els.feedbackCard.hidden = false;
     }
@@ -1097,9 +1135,13 @@ function clearSessionState() {
   state.lastChallengeResult = null;
   state.lastHeatmapPayload = null;
   state.currentAnalysisId = null;
+  state.currentAnalysisSummary = null;
   state.latestPatternMatch = null;
   renderPatternMatchBanner(null);
   resetFeedbackUI();
+  if (state.healthReady && !state.analysisInFlight) {
+    setAnalysisProgress(state.modelBackend === "onnx_int8" ? "Ready · INT8 ONNX" : "Ready · ONNX", 0, "ok");
+  }
 
   if (state.recordedUrl) {
     URL.revokeObjectURL(state.recordedUrl);
@@ -1976,6 +2018,7 @@ if (els.timelineCanvas) {
 
 async function runDemoReplay(sampleChoice) {
   if (state.micActive) stopMic();
+  clearUploadError();
   const ws = await ensureWebSocket();
   const telephony = els.toggleTelephony.checked;
   const filename = sampleChoice === "human" ? "sample_human_like.wav" : "sample_synthetic_like.wav";
@@ -1998,10 +2041,16 @@ async function runDemoReplay(sampleChoice) {
   state.recordedDurationSec = 4.0;
   state.activeOrigSampleRate = SAMPLE_RATE;
   state.activeDemoFilename = sampleChoice;
+  state.currentAnalysisId = null;
+  state.currentAnalysisSummary = null;
+  state.latestPatternMatch = null;
+  renderPatternMatchBanner(null);
+  resetFeedbackUI();
   state.chunksSent = 5; // 4.0s at 2.0s window / 0.5s hop
   els.telemetryDuration.textContent = "00:04.0";
   els.telemetryChunks.textContent = "5";
   updateLevelMeter(new Float32Array([0.2, -0.2, 0.15]));
+  setAnalysisProgress("Streaming demo...", 35, "ok");
 
   loadWaveformAndPlayer(
     `/samples/${filename}`,
@@ -2014,114 +2063,323 @@ async function runDemoReplay(sampleChoice) {
   ws.send(JSON.stringify({ mode: "demo_replay", sample: sampleChoice, telephony }));
 }
 
-// --- Drag-and-Drop Audio File Upload & Audit (2.0s window, 0.5s hop) ---
-async function streamSamplesThroughWebSocket(samples, sourceName) {
-  const ws = await ensureWebSocket();
-  const telephony = els.toggleTelephony.checked;
+// --- Full-Clip Batch Scoring & Strict 60s Upload Validation ---
+async function probeAudioFileDuration(file) {
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(file);
+    const probe = document.createElement("audio");
+    let done = false;
+    const finish = (dur) => {
+      if (done) return;
+      done = true;
+      probe.removeAttribute("src");
+      try {
+        probe.load();
+      } catch (e) {}
+      URL.revokeObjectURL(url);
+      resolve(Number.isFinite(dur) && dur > 0 ? dur : null);
+    };
+    const timer = setTimeout(() => finish(null), 3000);
+    probe.preload = "metadata";
+    probe.onloadedmetadata = () => {
+      clearTimeout(timer);
+      finish(probe.duration);
+    };
+    probe.onerror = () => {
+      clearTimeout(timer);
+      finish(null);
+    };
+    probe.src = url;
+  });
+}
+
+function applyBatchScoreResult(data, sourceName) {
+  const safeSource = sanitizeDisplayText(sourceName, "Audio Clip", 96);
+  const windows = Array.isArray(data.windows) ? data.windows : [];
+
   state.timeline = [];
   state.timelineRenderPoints = [];
   state.latestAggregation = null;
   state.hoveredPointIdx = -1;
   if (els.timelineTooltip) els.timelineTooltip.hidden = true;
-  if (state.playheadAnimId) {
-    cancelAnimationFrame(state.playheadAnimId);
-    state.playheadAnimId = null;
-  }
   state.rawWindows = [];
   state.allSegments = [];
+  state.scoredSegments = [];
   state.windowsAnalyzed = 0;
   state.silenceWindows = 0;
-  state.scoredSegments = [];
-  state.chunksSent = 0;
-  state.currentAnalysisId = null;
-  state.latestPatternMatch = null;
-  renderPatternMatchBanner(null);
+  state.chunksSent = windows.length;
+  els.telemetryChunks.textContent = String(windows.length);
+
+  let latestActiveWin = null;
+  let totalInfMs = 0;
+  let totalFeatMs = 0;
+  let totalModelMs = 0;
+
+  for (let i = 0; i < windows.length; i++) {
+    const w = windows[i];
+    const winRange = Array.isArray(w.window_sec) ? w.window_sec : [i, i + 2.0];
+    const startSec = Number(winRange[0] || 0);
+    const endSec = Number(winRange[1] || startSec + 2.0);
+    const chunkIdx = Number(w.window_index != null ? w.window_index : i);
+    if (w.is_silence) {
+      state.silenceWindows += 1;
+      state.allSegments.push({ chunkIndex: chunkIdx, startSec, endSec, isSilence: true });
+      continue;
+    }
+    state.windowsAnalyzed += 1;
+    state.allSegments.push({ chunkIndex: chunkIdx, startSec, endSec, isSilence: false });
+    const infMs = Number(w.inference_ms || 0);
+    const featMs = Number(w.feature_ms || 0);
+    const modMs = Number(w.model_ms || 0);
+    totalInfMs += infMs;
+    totalFeatMs += featMs;
+    totalModelMs += modMs;
+
+    const rawWin = {
+      chunkIndex: chunkIdx,
+      startSec,
+      endSec,
+      rawRisk: Number(w.risk_score || 0),
+      acousticRisk: Number(w.risk_score || 0),
+      llr: Number(w.llr || 0),
+      rms: Number(w.rms || 0),
+      acousticLabel: w.label || "genuine",
+      inferenceMs: infMs,
+      featureMs: featMs,
+      modelMs: modMs,
+      backend: w.backend || data.backend || "onnx_int8",
+      prosodyRisk: Number(w.prosody_risk || 0),
+      prosodyNotes: w.prosody_notes || [],
+      prosodySummary: w.prosody_summary || "",
+      prosodyMetrics: w.prosody_metrics || {},
+      topBands: data.explainability && Array.isArray(data.explainability.top_bands) ? data.explainability.top_bands : [],
+      explainSummary: data.explainability && data.explainability.summary ? data.explainability.summary : "",
+    };
+    state.rawWindows.push(rawWin);
+    latestActiveWin = rawWin;
+  }
+
+  state.currentAnalysisId = data.analysis_id ? String(data.analysis_id) : null;
+  state.currentAnalysisSummary = data.analysis_summary || null;
+  if (data.pattern_match) {
+    state.latestPatternMatch = data.pattern_match;
+    renderPatternMatchBanner(data.pattern_match);
+  } else {
+    state.latestPatternMatch = null;
+    renderPatternMatchBanner(null);
+  }
   resetFeedbackUI();
-  ws.send(JSON.stringify({ type: "reset_session" }));
+  if (els.feedbackCard) {
+    els.feedbackCard.hidden = !state.currentAnalysisId;
+  }
 
-  const winLen = SAMPLE_RATE * 2;
-  const hopLen = HOP_SAMPLES;
+  els.waveformSource.textContent = safeSource;
+  els.metaChannel.textContent = els.toggleTelephony.checked ? "Telephony 300–3400 Hz" : "Wideband 0–8 kHz";
+  els.metaWindows.textContent = `${state.windowsAnalyzed} ${state.windowsAnalyzed === 1 ? "window" : "windows"}`;
 
-  if (samples.length <= winLen) {
-    state.chunksSent = 1;
-    els.telemetryChunks.textContent = "1";
-    ws.send(
-      JSON.stringify({
-        audio_b64: float32ToPcm16Base64(samples),
-        sample_rate: SAMPLE_RATE,
-        telephony,
-        window_sec: [0.0, Number((samples.length / SAMPLE_RATE).toFixed(2))],
-      })
-    );
+  const durDisplay = formatDuration(Number(data.duration_sec || state.recordedDurationSec || 0));
+  if (latestActiveWin === null || data.is_silence) {
+    els.telemetryWindow.textContent = `Silence (${durDisplay})`;
+    els.l1Badge.className = "status-badge neutral";
+    els.l1Badge.textContent = "Silence";
+    els.l1Risk.textContent = "Gated";
+    els.l1Llr.textContent = "Excluded";
+    els.l1Latency.textContent = "0.0 ms";
+    els.l1Breakdown.textContent = "0.0 ms · 0.0 ms";
+    els.l1Backend.textContent = data.backend === "onnx_int8" ? "INT8 ONNX" : String(data.backend || "ONNX");
+    els.l2Badge.className = "status-badge neutral";
+    els.l2Badge.textContent = "Inactive";
+    els.l2Notes.textContent = "Inactive silence";
+    els.explainSummary.textContent = "No active speech detected above silence gate.";
+    recomputeCalibrationViews();
+    els.verdictBanner.dataset.status = "standby";
+    els.overallBadge.className = "status-badge neutral";
+    els.overallBadge.textContent = "Silence";
+    els.overallScore.textContent = "0.0%";
+    els.btnExportReport.disabled = false;
+    els.btnCopySummary.disabled = false;
+    setAnalysisProgress(`Ready · Complete (${durDisplay})`, 100, "ok");
     return;
   }
 
-  for (let start = 0; start + winLen <= samples.length; start += hopLen) {
-    const win = samples.subarray(start, start + winLen);
-    state.chunksSent += 1;
-    els.telemetryChunks.textContent = String(state.chunksSent);
-    ws.send(
-      JSON.stringify({
-        audio_b64: float32ToPcm16Base64(win),
-        sample_rate: SAMPLE_RATE,
-        telephony,
-        window_sec: [Number((start / SAMPLE_RATE).toFixed(2)), Number(((start + winLen) / SAMPLE_RATE).toFixed(2))],
-      })
-    );
-    await new Promise((r) => setTimeout(r, 40));
+  els.telemetryWindow.textContent = `Complete (${durDisplay})`;
+  els.btnExportReport.disabled = false;
+  els.btnCopySummary.disabled = false;
+
+  // Layer 1 (latest window + average latency across evaluated clip)
+  const nAct = Math.max(1, state.windowsAnalyzed);
+  els.l1Badge.className = `status-badge ${latestActiveWin.acousticLabel}`;
+  els.l1Badge.textContent = latestActiveWin.acousticLabel === "synthetic" ? "Synthetic" : "Genuine";
+  els.l1Risk.textContent = `${(latestActiveWin.acousticRisk * 100).toFixed(1)}%`;
+  els.l1Llr.textContent = `${latestActiveWin.llr >= 0 ? "+" : ""}${latestActiveWin.llr.toFixed(2)}`;
+  els.l1Latency.textContent = `${(totalInfMs / nAct).toFixed(1)} ms`;
+  els.l1Breakdown.textContent = `${(totalFeatMs / nAct).toFixed(1)} ms · ${(totalModelMs / nAct).toFixed(1)} ms`;
+  els.l1Backend.textContent = latestActiveWin.backend === "onnx_int8" ? "INT8 ONNX" : String(latestActiveWin.backend || "ONNX");
+
+  // Layer 2 (clip-level prosody)
+  const l2 = data.layer2_prosody || {
+    prosody_risk: latestActiveWin.prosodyRisk,
+    summary: latestActiveWin.prosodySummary,
+    metrics: latestActiveWin.prosodyMetrics,
+  };
+  const l2RiskVal = Number(l2.prosody_risk || 0);
+  const l2Status = l2RiskVal > 0.60 ? "high_risk" : l2RiskVal >= 0.35 ? "elevated_risk" : "trusted";
+  els.l2Badge.className = `status-badge ${l2Status}`;
+  els.l2Badge.textContent = l2Status === "trusted" ? "Natural" : "Anomalous";
+  els.l2Risk.textContent = `${(l2RiskVal * 100).toFixed(1)}%`;
+  const m = l2.metrics || {};
+  els.l2F0.textContent = `${m.f0_mean_hz ?? 0} Hz (±${m.f0_std_hz ?? 0})`;
+  els.l2Rhythm.textContent = `${m.syllable_rate_hz ?? 0} Hz · ${m.pause_regularity ?? 0}`;
+  els.l2Notes.textContent = formatProsodySummary(l2.summary);
+
+  recomputeCalibrationViews();
+
+  // Explainability
+  if (data.explainability) {
+    const exp = data.explainability;
+    const agg = state.latestAggregation || computeSessionAggregation();
+    const verdictCls = classifyRisk(agg.latestFused, agg.tandemRejected);
+    els.explainSummary.textContent = formatPlainTakeaway(exp, verdictCls);
+    els.metaTopBands.textContent = formatAttributionPill(exp);
+    els.explainMethod.textContent = exp.method === "grad_cam" ? "Grad-CAM" : "Spectral";
+    const dom = exp.domain_importance || {};
+    els.domLfcc.textContent = dom.lfcc != null ? `${Math.round(dom.lfcc * 100)}%` : "—";
+    els.domCqcc.textContent = dom.cqcc != null ? `${Math.round(dom.cqcc * 100)}%` : "—";
+    els.domMgd.textContent = dom.phase_mgd != null ? `${Math.round(dom.phase_mgd * 100)}%` : "—";
+    state.lastHeatmapPayload = {
+      heatmap: exp.heatmap || [],
+      bandLabels: exp.freq_bands_hz || [],
+      telephony: exp.telephony,
+    };
+    drawHeatmap(exp.heatmap || [], exp.freq_bands_hz || [], exp.telephony);
   }
 
-  const lastStart = Math.floor((samples.length - winLen) / hopLen) * hopLen;
-  if (lastStart + winLen < samples.length && samples.length - (lastStart + hopLen) >= SAMPLE_RATE * 0.25) {
-    const tailStart = lastStart + hopLen;
-    const tail = samples.subarray(tailStart);
-    state.chunksSent += 1;
-    els.telemetryChunks.textContent = String(state.chunksSent);
-    ws.send(
-      JSON.stringify({
-        audio_b64: float32ToPcm16Base64(tail),
-        sample_rate: SAMPLE_RATE,
-        telephony,
-        window_sec: [Number((tailStart / SAMPLE_RATE).toFixed(2)), Number((samples.length / SAMPLE_RATE).toFixed(2))],
-      })
-    );
+  setAnalysisProgress(`Ready · Complete (${state.windowsAnalyzed} win)`, 100, "ok");
+}
+
+async function scoreSamplesBatch(samples, sourceName, existingWavBlob = null) {
+  if (!samples || samples.length === 0) return;
+  const clipDuration = samples.length / SAMPLE_RATE;
+  if (clipDuration > MAX_UPLOAD_SECONDS) {
+    const msg = "Audio exceeds the 60-second limit on the hosted demo. Please upload a clip 60 seconds or shorter.";
+    setUploadError(msg);
+    els.waveformSource.textContent = "Rejected (>60s)";
+    return;
   }
-  els.waveformSource.textContent = sanitizeDisplayText(sourceName, "Audio Clip", 96);
+
+  state.analysisInFlight = true;
+  state.currentAnalysisId = null;
+  state.currentAnalysisSummary = null;
+  state.latestPatternMatch = null;
+  renderPatternMatchBanner(null);
+  resetFeedbackUI();
+  clearUploadError();
+
+  els.btnReanalyze.disabled = true;
+  els.telemetryWindow.textContent = `Scoring ${formatDuration(clipDuration)}...`;
+  setAnalysisProgress(`Analyzing ${clipDuration.toFixed(1)}s clip...`, 30, "ok");
+
+  try {
+    const wavBlob = existingWavBlob || encodeWavBlob(samples, SAMPLE_RATE);
+    const wavBuf = await wavBlob.arrayBuffer();
+    if (wavBuf.byteLength > MAX_UPLOAD_BYTES) {
+      throw new Error("Encoded clip exceeds the 10 MB upload limit.");
+    }
+    setAnalysisProgress(`Scoring ${clipDuration.toFixed(1)}s clip...`, 65, "ok");
+    const res = await fetch("/api/score", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        audio_b64: arrayBufferToBase64(wavBuf),
+        filename: sanitizeDownloadFilename(sourceName, "audio_upload.wav"),
+        sample_rate: SAMPLE_RATE,
+        telephony: els.toggleTelephony.checked,
+        max_windows: 120,
+        hop_sec: 1.0,
+        include_details: true,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.detail || `Clip analysis failed (${res.status})`);
+    }
+    state.healthReady = true;
+    state.healthFailCount = 0;
+    applyBatchScoreResult(data, sourceName);
+  } catch (err) {
+    const errMsg = sanitizeDisplayText(err.message || "Audio analysis failed.", "Audio analysis failed.", 200);
+    setUploadError(errMsg);
+    els.telemetryWindow.textContent = "Analysis failed";
+    setAnalysisProgress(state.healthReady ? "Ready · Error" : "Server offline", 0, state.healthReady ? "ok" : "error");
+  } finally {
+    state.analysisInFlight = false;
+    els.btnReanalyze.disabled = !state.hasAudioLoaded;
+  }
 }
 
 async function handleUploadedFile(file) {
   if (!file) return;
   if (state.micActive) stopMic();
+  clearUploadError();
   clearSessionState();
 
   const safeFilename = sanitizeDownloadFilename(file.name, "audio_upload.wav");
   els.waveformSource.textContent = safeFilename;
 
   if (typeof file.size === "number" && file.size > MAX_UPLOAD_BYTES) {
+    const msg = `File exceeds the ${(MAX_UPLOAD_BYTES / (1024 * 1024)).toFixed(0)} MB maximum upload limit. Please choose a clip 60 seconds or shorter.`;
+    clearSessionState();
+    setUploadError(msg);
     els.waveformSource.textContent = "Upload rejected (too large)";
-    alert(`File exceeds the ${(MAX_UPLOAD_BYTES / (1024 * 1024)).toFixed(0)} MB maximum upload size.`);
     return;
   }
 
+  let rejectedByLimit = false;
   try {
+    setAnalysisProgress("Checking audio duration...", 15, "ok");
     const arrayBuffer = await file.arrayBuffer();
     let mono16k = null;
     let origSr = SAMPLE_RATE;
+    let browserDecoded = false;
 
     try {
       const decodeCtx = new (window.AudioContext || window.webkitAudioContext)();
-      const audioBuf = await decodeCtx.decodeAudioData(arrayBuffer.slice(0));
-      origSr = audioBuf.sampleRate;
-      const numChannels = audioBuf.numberOfChannels;
-      const length = audioBuf.length;
-      const mono = new Float32Array(length);
-      for (let ch = 0; ch < numChannels; ch++) {
-        const chData = audioBuf.getChannelData(ch);
-        for (let i = 0; i < length; i++) mono[i] += chData[i] / numChannels;
+      try {
+        const audioBuf = await decodeCtx.decodeAudioData(arrayBuffer.slice(0));
+        origSr = audioBuf.sampleRate;
+        const decodedDur = Number(audioBuf.duration || (audioBuf.length / Math.max(origSr, 1)));
+        if (decodedDur > MAX_UPLOAD_SECONDS) {
+          rejectedByLimit = true;
+          clearSessionState();
+          setUploadError("Audio exceeds the 60-second limit on the hosted demo. Please upload a clip 60 seconds or shorter.");
+          els.waveformSource.textContent = "Rejected (>60s)";
+          return;
+        }
+        const numChannels = audioBuf.numberOfChannels;
+        const length = audioBuf.length;
+        const mono = new Float32Array(length);
+        for (let ch = 0; ch < numChannels; ch++) {
+          const chData = audioBuf.getChannelData(ch);
+          for (let i = 0; i < length; i++) mono[i] += chData[i] / numChannels;
+        }
+        mono16k = downsampleFloat32(mono, origSr, SAMPLE_RATE);
+        browserDecoded = true;
+      } finally {
+        await decodeCtx.close().catch(() => {});
       }
-      await decodeCtx.close().catch(() => {});
-      mono16k = downsampleFloat32(mono, origSr, SAMPLE_RATE);
     } catch (browserErr) {
+      browserDecoded = false;
+    }
+
+    if (!browserDecoded) {
+      const probedDuration = await probeAudioFileDuration(file);
+      if (probedDuration !== null && probedDuration > MAX_UPLOAD_SECONDS) {
+        rejectedByLimit = true;
+        clearSessionState();
+        setUploadError("Audio exceeds the 60-second limit on the hosted demo. Please upload a clip 60 seconds or shorter.");
+        els.waveformSource.textContent = "Rejected (>60s)";
+        return;
+      }
       const res = await fetch("/api/analyze-file", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -2139,22 +2397,25 @@ async function handleUploadedFile(file) {
       mono16k = pcm16Base64ToFloat32(data.pcm16_b64);
     }
 
-    const maxUploadSamples = SAMPLE_RATE * MAX_UPLOAD_SECONDS;
-    if (mono16k.length > maxUploadSamples) {
-      mono16k = mono16k.subarray(0, maxUploadSamples);
-    }
-    if (mono16k.length === 0) {
+    if (!mono16k || mono16k.length === 0) {
       throw new Error("Uploaded file contains no audio samples");
     }
 
     const durationSec = mono16k.length / SAMPLE_RATE;
+    if (durationSec > MAX_UPLOAD_SECONDS) {
+      rejectedByLimit = true;
+      clearSessionState();
+      setUploadError("Audio exceeds the 60-second limit on the hosted demo. Please upload a clip 60 seconds or shorter.");
+      els.waveformSource.textContent = "Rejected (>60s)";
+      return;
+    }
+
     state.lastRecordedSamples = mono16k;
     state.recordedDurationSec = durationSec;
     state.activeOrigSampleRate = origSr;
     state.activeDemoFilename = null;
 
     els.telemetryDuration.textContent = formatDuration(durationSec);
-    updateLevelMeter(mono16k.subarray(0, Math.min(mono16k.length, SAMPLE_RATE)));
 
     const wavBlob = encodeWavBlob(mono16k, SAMPLE_RATE);
     if (state.recordedUrl) URL.revokeObjectURL(state.recordedUrl);
@@ -2170,10 +2431,14 @@ async function handleUploadedFile(file) {
       `veritas_upload_${makeTimestampTag()}.wav`
     );
 
-    await streamSamplesThroughWebSocket(mono16k, safeFilename);
+    await scoreSamplesBatch(mono16k, safeFilename, wavBlob);
   } catch (err) {
-    els.waveformSource.textContent = "Upload error";
-    alert(`Failed to decode audio file: ${err.message || err}`);
+    if (!rejectedByLimit) {
+      clearSessionState();
+      els.waveformSource.textContent = "Upload error";
+      setUploadError(err.message || "Failed to decode audio file.");
+      setAnalysisProgress(state.healthReady ? "Ready · Error" : "Server offline", 0, state.healthReady ? "ok" : "error");
+    }
   }
 }
 
@@ -2243,7 +2508,9 @@ async function startMic() {
   state.silenceWindows = 0;
   state.chunksSent = 0;
   state.currentAnalysisId = null;
+  state.currentAnalysisSummary = null;
   state.latestPatternMatch = null;
+  clearUploadError();
   renderPatternMatchBanner(null);
   resetFeedbackUI();
   state.micActive = true;
@@ -2388,7 +2655,7 @@ async function reanalyzeRecordedClip() {
 
   const srcName = state.activeInputSource && state.activeInputSource !== "Idle" ? state.activeInputSource : "Recorded Clip";
   els.waveformSource.textContent = srcName;
-  await streamSamplesThroughWebSocket(state.lastRecordedSamples, srcName);
+  await scoreSamplesBatch(state.lastRecordedSamples, srcName);
 }
 
 // --- Forensic Report Export & Summary Copy ---
@@ -2708,6 +2975,7 @@ els.btnCopySummary.addEventListener("click", copyForensicSummary);
 
 els.btnReset.addEventListener("click", async () => {
   if (state.micActive) stopMic();
+  clearUploadError();
   clearSessionState();
   try {
     const ws = await ensureWebSocket();

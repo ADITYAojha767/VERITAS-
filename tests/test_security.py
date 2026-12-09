@@ -306,7 +306,7 @@ class TestSecurityIntegration(unittest.TestCase):
                     json={"filename": "too_long.wav", "audio_b64": long_wav_b64},
                     timeout=5.0,
                 )
-                self.assertEqual(res_long.status_code, 413)
+                self.assertEqual(res_long.status_code, 400)
 
                 ok_wav_b64 = base64.b64encode(_make_wav_bytes(1.5)).decode("ascii")
                 res_ok = requests.post(
@@ -320,6 +320,45 @@ class TestSecurityIntegration(unittest.TestCase):
                 self.assertNotIn("..", body["filename"])
                 self.assertTrue(body["filename"].endswith("_clip.wav"))
                 self.assertEqual(list(app_dur.state.sandbox.uploads_dir.iterdir()), [])
+
+    def test_60s_limit_and_full_duration_scoring(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = SecurityConfig.from_env(runtime_dir=tmpdir, rate_limit_enabled=False)
+            self.assertEqual(cfg.max_audio_seconds, 60.0)
+            self.assertEqual(cfg.max_upload_bytes, 10 * 1024 * 1024)
+            app = create_app(security_config=cfg)
+            with _running_server(app) as base_url:
+                # 61.5s clip must be rejected immediately with HTTP 400 before spectrogram/ONNX inference
+                over_b64 = base64.b64encode(_make_wav_bytes(61.5)).decode("ascii")
+                res_over = requests.post(
+                    f"{base_url}/api/score",
+                    json={"filename": "over_60s.wav", "audio_b64": over_b64, "sample_rate": TARGET_SAMPLE_RATE},
+                    timeout=10.0,
+                )
+                self.assertEqual(res_over.status_code, 400)
+                self.assertIn("60-second", res_over.json().get("detail", ""))
+
+                # Full 60.0s clip scores across its full duration (59 windows at 1.0s hop, not capped at 2s)
+                full_60s_b64 = base64.b64encode(_make_wav_bytes(60.0)).decode("ascii")
+                res_full = requests.post(
+                    f"{base_url}/api/score",
+                    json={
+                        "filename": "full_60s.wav",
+                        "audio_b64": full_60s_b64,
+                        "sample_rate": TARGET_SAMPLE_RATE,
+                        "include_details": True,
+                    },
+                    timeout=20.0,
+                )
+                self.assertEqual(res_full.status_code, 200)
+                data = res_full.json()
+                self.assertGreaterEqual(data["windows_evaluated"], 55)
+                self.assertGreaterEqual(data["duration_sec"], 59.5)
+                self.assertIn("analysis_id", data)
+                self.assertIn("analysis_summary", data)
+                self.assertIn("explainability", data)
+                self.assertIn("layer2_prosody", data)
+                self.assertEqual(list(app.state.sandbox.uploads_dir.iterdir()), [])
 
     def test_rate_limiting_and_pdf_sanitization(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

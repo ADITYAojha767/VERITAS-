@@ -59,7 +59,7 @@ class PatternMemoryConfig:
     store_path: Path = DEFAULT_PATTERN_STORE_PATH
     max_patterns: int = 2000
     cache_max_entries: int = 512
-    cache_ttl_seconds: float = 1800.0
+    cache_ttl_seconds: float = 3600.0
     similarity_threshold: float = 0.95
     max_confidence_adjustment: float = 0.14
     consensus_threshold: int = 3
@@ -105,7 +105,7 @@ class PatternMemoryConfig:
             store_path=Path(raw_path).resolve(),
             max_patterns=max_patterns if max_patterns is not None else _env_int("VERITAS_MAX_PATTERNS", 2000),
             cache_max_entries=_env_int("VERITAS_ANALYSIS_CACHE_MAX", 512, lo=16),
-            cache_ttl_seconds=float(_env_int("VERITAS_ANALYSIS_CACHE_TTL_SECONDS", 1800, lo=30)),
+            cache_ttl_seconds=float(_env_int("VERITAS_ANALYSIS_CACHE_TTL_SECONDS", 3600, lo=1)),
             similarity_threshold=(
                 float(similarity_threshold)
                 if similarity_threshold is not None
@@ -361,6 +361,7 @@ class PatternMemoryStore:
         self.config = config or PatternMemoryConfig.from_env()
         self._lock = threading.RLock()
         self._analysis_cache: OrderedDict[str, AnalysisCacheEntry] = OrderedDict()
+        self._last_cache_persist_ts: float = 0.0
         self._patterns: list[dict[str, Any]] = []
         self._accurate_confirmations: int = 0
         self._load()
@@ -548,6 +549,72 @@ class PatternMemoryStore:
                 self._patterns = local_patterns
 
             self._prune_patterns_locked()
+            self._load_analysis_cache_locked()
+
+    @property
+    def _cache_path(self) -> Path:
+        return self.config.store_path.with_name(f"{self.config.store_path.stem}_cache.json")
+
+    def _load_analysis_cache_locked(self) -> None:
+        if not self._cache_path.is_file():
+            return
+        now = time.time()
+        cutoff = now - self.config.cache_ttl_seconds
+        try:
+            raw = json.loads(self._cache_path.read_text(encoding="utf-8"))
+            entries = raw.get("analyses", []) if isinstance(raw, dict) else []
+            if not isinstance(entries, list):
+                return
+            for item in entries:
+                if not isinstance(item, dict):
+                    continue
+                aid = str(item.get("analysis_id") or "").strip()
+                created_at = float(item.get("created_at") or 0.0)
+                if not aid or created_at < cutoff:
+                    continue
+                fp_raw = item.get("fingerprint") or []
+                fp = [round(float(x), 5) for x in fp_raw] if isinstance(fp_raw, list) and len(fp_raw) == FINGERPRINT_DIM else []
+                traits_raw = item.get("traits") or []
+                traits = [sanitize_display_text(t, max_len=64) for t in traits_raw if t][:6] if isinstance(traits_raw, list) else []
+                self._analysis_cache[aid] = AnalysisCacheEntry(
+                    analysis_id=aid,
+                    created_at=created_at,
+                    source_type=sanitize_display_text(item.get("source_type"), fallback="stream", max_len=32),
+                    fingerprint=fp,
+                    traits=traits,
+                    predicted_label=str(item.get("predicted_label") or "real"),
+                    model_risk=float(item.get("model_risk") or 0.0),
+                    adjusted_risk=float(item.get("adjusted_risk") or 0.0),
+                    llr=float(item.get("llr") or 0.0),
+                    telephony=bool(item.get("telephony", False)),
+                )
+            self._prune_cache_locked(now)
+        except Exception:
+            pass
+
+    def _save_analysis_cache_locked(self) -> None:
+        self._prune_cache_locked()
+        self.config.store_path.parent.mkdir(parents=True, exist_ok=True)
+        items = [
+            {
+                "analysis_id": entry.analysis_id,
+                "created_at": entry.created_at,
+                "source_type": entry.source_type,
+                "fingerprint": list(entry.fingerprint),
+                "traits": list(entry.traits),
+                "predicted_label": entry.predicted_label,
+                "model_risk": round(entry.model_risk, 4),
+                "adjusted_risk": round(entry.adjusted_risk, 4),
+                "llr": round(entry.llr, 4),
+                "telephony": entry.telephony,
+            }
+            for entry in self._analysis_cache.values()
+        ]
+        payload = {"version": 1, "updated_at": datetime.now(timezone.utc).isoformat(), "analyses": items}
+        tmp_path = self._cache_path.with_suffix(".json.tmp")
+        tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        tmp_path.replace(self._cache_path)
+        self._last_cache_persist_ts = time.monotonic()
 
     def _save_locked(self) -> None:
         self.config.store_path.parent.mkdir(parents=True, exist_ok=True)
@@ -573,11 +640,13 @@ class PatternMemoryStore:
         source_type: str = "stream",
         telephony: bool = False,
         analysis_id: str | None = None,
+        persist: bool = True,
     ) -> str:
         """Store an acoustic fingerprint temporarily so feedback can reference analysis_id without raw audio."""
         aid = analysis_id or uuid.uuid4().hex[:16]
         with self._lock:
             now = time.time()
+            is_new = aid not in self._analysis_cache
             self._prune_cache_locked(now)
             self._analysis_cache[aid] = AnalysisCacheEntry(
                 analysis_id=aid,
@@ -593,6 +662,8 @@ class PatternMemoryStore:
             )
             self._analysis_cache.move_to_end(aid)
             self._prune_cache_locked(now)
+            if persist and (is_new or (time.monotonic() - self._last_cache_persist_ts) >= 5.0):
+                self._save_analysis_cache_locked()
         return aid
 
     def get_analysis(self, analysis_id: str) -> AnalysisCacheEntry | None:
@@ -716,11 +787,53 @@ class PatternMemoryStore:
         consent: bool = False,
         reviewer_token: str | None = None,
         client_key: str = "unknown",
+        acoustic_summary: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Record verdict feedback for a cached analysis_id with anti-poisoning activation rules."""
+        is_trusted = self._is_valid_reviewer(reviewer_token)
         entry = self.get_analysis(analysis_id)
         if entry is None:
-            raise KeyError("Analysis ID not found or expired.")
+            # Allow authenticated reviewer feedback with client acoustic summary even after worker restarts
+            if is_trusted and (accurate or isinstance(acoustic_summary, dict)):
+                summary = acoustic_summary if isinstance(acoustic_summary, dict) else {}
+                fp_raw = summary.get("fingerprint")
+                if isinstance(fp_raw, list) and len(fp_raw) == FINGERPRINT_DIM:
+                    fp_arr = np.asarray(fp_raw, dtype=np.float64)
+                    fp_norm = float(np.linalg.norm(fp_arr))
+                    fp_list = [round(float(x / fp_norm), 5) for x in fp_arr] if fp_norm > 1e-9 else []
+                else:
+                    fp_list = []
+                if not fp_list:
+                    # Synthesize normalized unit vector from summary risk/score when raw fingerprint was omitted
+                    raw_fallback = np.zeros(FINGERPRINT_DIM, dtype=np.float64)
+                    risk_val = float(np.clip(float(summary.get("model_score") or 0.5), 0.0, 1.0))
+                    raw_fallback[-2] = max(0.05, risk_val)
+                    raw_fallback[-1] = float(summary.get("llr") or 0.0) * 0.25
+                    fp_list = _safe_norm_vector(raw_fallback)
+                traits_raw = summary.get("dominant_traits") or []
+                clean_traits = (
+                    [sanitize_display_text(t, max_len=64) for t in traits_raw if t][:6]
+                    if isinstance(traits_raw, list)
+                    else []
+                )
+                pred = str(summary.get("predicted_label") or "real")
+                if pred not in {"real", "spoof", "suspicious"}:
+                    pred = "real"
+                model_risk_val = float(np.clip(float(summary.get("model_score") or 0.0), 0.0, 1.0))
+                entry = AnalysisCacheEntry(
+                    analysis_id=sanitize_display_text(analysis_id, fallback=uuid.uuid4().hex[:16], max_len=64),
+                    created_at=time.time(),
+                    source_type=sanitize_display_text(summary.get("source_type"), fallback="recovered", max_len=32),
+                    fingerprint=fp_list,
+                    traits=clean_traits or ["reviewer-submitted summary"],
+                    predicted_label=pred,
+                    model_risk=model_risk_val,
+                    adjusted_risk=model_risk_val,
+                    llr=float(summary.get("llr") or 0.0),
+                    telephony=bool(summary.get("telephony", False)),
+                )
+            else:
+                raise KeyError("Analysis ID not found or expired.")
 
         if accurate:
             with self._lock:
@@ -745,11 +858,16 @@ class PatternMemoryStore:
                 "stats": self.stats(),
             }
 
-        is_trusted = self._is_valid_reviewer(reviewer_token)
         clean_tag = sanitize_display_text(tag, fallback="hard_case", max_len=48)
         clean_notes = sanitize_display_text(notes, fallback="", max_len=160)
         client_hash = self._hash_client(client_key)
-        q = np.asarray(entry.fingerprint, dtype=np.float64)
+        fp_for_store = list(entry.fingerprint)
+        if len(fp_for_store) != FINGERPRINT_DIM:
+            raw_fb = np.zeros(FINGERPRINT_DIM, dtype=np.float64)
+            raw_fb[-2] = max(0.05, float(entry.model_risk))
+            raw_fb[-1] = float(entry.llr) * 0.25
+            fp_for_store = _safe_norm_vector(raw_fb)
+        q = np.asarray(fp_for_store, dtype=np.float64)
 
         with self._lock:
             # Deduplicate / accumulate consensus on near-identical pending/active patterns (>= 0.94 sim, same label)
@@ -758,7 +876,7 @@ class PatternMemoryStore:
                 if pat.get("actual_label") != actual_label:
                     continue
                 v = np.asarray(pat["fingerprint"], dtype=np.float64)
-                if float(np.dot(q, v)) >= 0.94:
+                if q.size == FINGERPRINT_DIM and v.size == FINGERPRINT_DIM and float(np.dot(q, v)) >= 0.94:
                     matched_existing = pat
                     break
 
@@ -786,7 +904,7 @@ class PatternMemoryStore:
                     "pattern_id": uuid.uuid4().hex[:12],
                     "analysis_id": entry.analysis_id,
                     "created_at": datetime.now(timezone.utc).isoformat(),
-                    "fingerprint": list(entry.fingerprint),
+                    "fingerprint": fp_for_store,
                     "actual_label": actual_label,
                     "predicted_label": entry.predicted_label,
                     "model_score": round(entry.model_risk, 4),

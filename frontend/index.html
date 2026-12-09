@@ -230,12 +230,13 @@
       <section class="card upload-dropzone" id="upload-dropzone" tabindex="0">
         <div class="upload-copy">
           <strong>Upload or Drop Audio File</strong>
-          <span class="card-sub">WAV, MP3, OGG, M4A, WebM (16 kHz mono)</span>
+          <span class="card-sub">WAV, MP3, OGG, M4A, WebM (16 kHz mono · Max 60s, 10 MB)</span>
         </div>
         <div class="upload-actions">
           <input type="file" id="file-upload-input" accept=".wav,.mp3,.ogg,.m4a,.webm" hidden />
           <button id="btn-upload-file" class="btn btn-secondary btn-sm veritas-pressable" type="button">Upload Audio File</button>
         </div>
+        <div class="upload-error-banner" id="upload-error-banner" role="alert" hidden></div>
       </section>
 
       <!-- Live Visualizations -->

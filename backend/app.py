@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gc
 import math
 import os
 import sys
@@ -33,6 +34,7 @@ from backend.security import (
     SecurityConfig,
     SlidingWindowRateLimiter,
     UploadValidationError,
+    check_pcm_duration_bytes,
     decode_base64_audio_bytes,
     mask_error_detail,
     resolve_sandboxed_path,
@@ -120,7 +122,9 @@ class ClipScoreRequest(BaseModel):
     filename: str | None = None
     sample_rate: int = Field(default=TARGET_SAMPLE_RATE, ge=8000, le=96000)
     telephony: bool = False
-    max_windows: int = Field(default=5, ge=1, le=32)
+    max_windows: int = Field(default=120, ge=1, le=160)
+    hop_sec: float | None = Field(default=None, ge=0.25, le=2.0)
+    include_details: bool = False
 
 
 class VerdictFeedbackRequest(BaseModel):
@@ -131,6 +135,7 @@ class VerdictFeedbackRequest(BaseModel):
     notes: str | None = Field(default=None, max_length=160)
     consent: bool = False
     reviewer_token: str | None = Field(default=None, max_length=128)
+    acoustic_summary: dict[str, Any] | None = None
 
 
 class SessionLLRAggregator:
@@ -470,11 +475,18 @@ def create_app(
         ttl = payload.ttl_seconds if payload else 120
         return challenge_manager.issue_challenge(ttl_seconds=ttl)
 
-    @app.post("/challenge/verify")
-    def verify_challenge(request: Request, payload: ChallengeVerifyRequest) -> dict[str, Any]:
-        _enforce_rate_limit(request, "inference", sec_cfg.inference_rpm)
+    def _reject_duration() -> UploadValidationError:
+        msg = (
+            "Audio duration exceeds the 60-second maximum limit."
+            if abs(sec_cfg.max_audio_seconds - 60.0) < 0.01
+            else f"Audio duration exceeds the {sec_cfg.max_audio_seconds:.0f}-second maximum limit."
+        )
+        return UploadValidationError(msg, status_code=400)
+
+    def _verify_challenge_sync(payload: ChallengeVerifyRequest) -> dict[str, Any]:
         if payload.audio_b64:
-            decode_base64_audio_bytes(payload.audio_b64, max_bytes=sec_cfg.max_upload_bytes)
+            raw_bytes = decode_base64_audio_bytes(payload.audio_b64, max_bytes=sec_cfg.max_upload_bytes)
+            check_pcm_duration_bytes(len(raw_bytes), payload.sample_rate, sec_cfg.max_audio_seconds)
         result = challenge_manager.verify_challenge(
             challenge_id=payload.challenge_id,
             audio_b64=payload.audio_b64,
@@ -486,10 +498,9 @@ def create_app(
             audio, sr = decode_audio_payload(audio_b64=payload.audio_b64, sample_rate=payload.sample_rate)
             if audio.size > 0:
                 if float(audio.size / max(sr, 1)) > sec_cfg.max_audio_seconds:
-                    raise UploadValidationError(
-                        f"Audio duration exceeds maximum limit of {sec_cfg.max_audio_seconds:.0f}s.",
-                        status_code=413,
-                    )
+                    del audio
+                    gc.collect()
+                    raise _reject_duration()
                 acoustic = detector.predict_window(audio, sample_rate=sr, telephony=payload.telephony)
                 result["acoustic_risk"] = round(acoustic["risk_score"], 4)
                 result["acoustic_llr"] = acoustic["llr"]
@@ -500,12 +511,15 @@ def create_app(
                     result["verified"] = False
                     result["tandem_rejected"] = True
                     result["notes"] = f"tandem_rejected_layer1_spoof ({result.get('notes', '')})"
+                del audio
         return result
 
-    @app.post("/api/analyze-file")
-    def analyze_uploaded_file(request: Request, payload: FileAnalyzeDecodeRequest) -> dict[str, Any]:
-        """Server-side decode fallback for uploaded audio containers (.wav, .mp3, .ogg, .m4a, .webm)."""
+    @app.post("/challenge/verify")
+    async def verify_challenge(request: Request, payload: ChallengeVerifyRequest) -> dict[str, Any]:
         _enforce_rate_limit(request, "inference", sec_cfg.inference_rpm)
+        return await asyncio.to_thread(_verify_challenge_sync, payload)
+
+    def _analyze_uploaded_file_sync(payload: FileAnalyzeDecodeRequest) -> dict[str, Any]:
         sandbox.sweep_expired()
         raw_bytes = decode_base64_audio_bytes(payload.audio_b64, max_bytes=sec_cfg.max_upload_bytes)
         audio, sr, safe_name = validate_and_decode_container(
@@ -515,20 +529,26 @@ def create_app(
             max_duration_sec=sec_cfg.max_audio_seconds,
             target_sr=TARGET_SAMPLE_RATE,
         )
-
+        del raw_bytes
+        duration_sec = round(float(audio.size / sr), 2)
         pcm16 = (np.clip(audio, -1.0, 1.0) * 32767.0).astype(np.int16)
         pcm16_b64 = base64.b64encode(pcm16.tobytes()).decode("ascii")
+        del audio, pcm16
+        gc.collect()
         return {
             "filename": safe_name,
             "sample_rate": sr,
-            "duration_sec": round(float(audio.size / sr), 2),
+            "duration_sec": duration_sec,
             "pcm16_b64": pcm16_b64,
         }
 
-    @app.post("/api/score")
-    def score_audio_clip(request: Request, payload: ClipScoreRequest) -> dict[str, Any]:
-        """Score an uploaded audio clip using evaluation-aligned windowing, temperature LLR, and calibration."""
+    @app.post("/api/analyze-file")
+    async def analyze_uploaded_file(request: Request, payload: FileAnalyzeDecodeRequest) -> dict[str, Any]:
+        """Server-side decode fallback for uploaded audio containers (.wav, .mp3, .ogg, .m4a, .webm)."""
         _enforce_rate_limit(request, "inference", sec_cfg.inference_rpm)
+        return await asyncio.to_thread(_analyze_uploaded_file_sync, payload)
+
+    def _score_clip_sync(payload: ClipScoreRequest) -> dict[str, Any]:
         sandbox.sweep_expired()
         raw_b64 = payload.audio_b64.split(",", 1)[-1].strip()
         raw_bytes = decode_base64_audio_bytes(raw_b64, max_bytes=sec_cfg.max_upload_bytes)
@@ -548,28 +568,25 @@ def create_app(
             )
 
         if audio is None:
+            check_pcm_duration_bytes(len(raw_bytes), sr, sec_cfg.max_audio_seconds)
             audio, sr = decode_audio_payload(audio_b64=raw_b64, sample_rate=sr)
             if audio.size > 0 and float(audio.size / max(sr, 1)) > sec_cfg.max_audio_seconds:
-                raise UploadValidationError(
-                    f"Audio duration exceeds maximum limit of {sec_cfg.max_audio_seconds:.0f}s.",
-                    status_code=413,
-                )
+                del audio, raw_bytes, raw_b64
+                gc.collect()
+                raise _reject_duration()
+        del raw_bytes, raw_b64
+
         if audio.size == 0:
             raise HTTPException(status_code=400, detail="Empty audio payload")
 
+        duration_sec = round(float(audio.size / sr), 3)
+        hop = float(payload.hop_sec) if payload.hop_sec is not None else EVAL_HOP_SEC
         windows = slice_sliding_windows(
             audio,
             sample_rate=sr,
             window_sec=DEFAULT_WINDOW_SEC,
-            hop_sec=EVAL_HOP_SEC,
+            hop_sec=hop,
         )
-        active_windows = [
-            w for w in windows if float(np.sqrt(np.mean(w[0] ** 2))) >= detector.silence_rms_threshold
-        ]
-        chosen = active_windows if active_windows else windows
-        if len(chosen) > payload.max_windows:
-            indices = np.linspace(0, len(chosen) - 1, num=payload.max_windows, dtype=int)
-            chosen = [chosen[int(i)] for i in indices]
 
         aggregator = SessionLLRAggregator(trim_fraction=TRIM_FRACTION)
         clip_prosody = ProsodyTracker(sample_rate=TARGET_SAMPLE_RATE)
@@ -577,39 +594,150 @@ def create_app(
         agg_state: dict[str, Any] | None = None
         fp_vectors: list[np.ndarray] = []
         last_traits: list[str] = []
-        for idx, (win_audio, start_s, end_s) in enumerate(chosen):
-            res = detector.predict_window(win_audio, sample_rate=sr, telephony=payload.telephony, return_features=True)
-            prepared_win = res.pop("_window")
-            stacked_feat = res.pop("_stacked")
-            if not res["is_silence"]:
-                agg_state = aggregator.update(res["llr"])
-                l2_out = clip_prosody.update(prepared_win, sample_rate=TARGET_SAMPLE_RATE)
-                fp_vec, fp_traits = extract_acoustic_fingerprint(
-                    prepared_win,
-                    stacked_features=stacked_feat,
-                    prosody_metrics=l2_out.get("metrics"),
-                    model_risk=float(res["risk_score"]),
-                    llr=float(res["llr"]),
-                    sample_rate=TARGET_SAMPLE_RATE,
-                    telephony=payload.telephony,
+        last_l2: dict[str, Any] | None = None
+        peak_explain_risk = -1.0
+        rep_win_audio: np.ndarray | None = None
+        rep_stacked_feat: np.ndarray | None = None
+        silence_count = 0
+
+        if payload.include_details:
+            rms_list = [float(np.sqrt(np.mean(w[0] ** 2))) for w in windows]
+            active_indices = [i for i, r in enumerate(rms_list) if r >= detector.silence_rms_threshold]
+            if len(active_indices) > payload.max_windows:
+                sel = np.linspace(0, len(active_indices) - 1, num=payload.max_windows, dtype=int)
+                selected_active = {active_indices[int(i)] for i in sel}
+            else:
+                selected_active = set(active_indices)
+
+            for idx, (win_audio, start_s, end_s) in enumerate(windows):
+                rms_val = rms_list[idx]
+                if rms_val < detector.silence_rms_threshold:
+                    silence_count += 1
+                    window_results.append(
+                        {
+                            "window_index": idx,
+                            "window_sec": [start_s, end_s],
+                            "risk_score": 0.0,
+                            "llr": 0.0,
+                            "is_silence": True,
+                            "rms": round(rms_val, 6),
+                            "label": "silence",
+                            "inference_ms": 0.0,
+                            "feature_ms": 0.0,
+                            "model_ms": 0.0,
+                            "backend": detector.backend,
+                        }
+                    )
+                    continue
+                if idx not in selected_active:
+                    continue
+                res = detector.predict_window(win_audio, sample_rate=sr, telephony=payload.telephony, return_features=True)
+                prepared_win = res.pop("_window")
+                stacked_feat = res.pop("_stacked")
+                if not res["is_silence"]:
+                    agg_state = aggregator.update(
+                        res["llr"],
+                        raw_p_spoof=res["risk_score"],
+                        single_threshold=tandem_threshold,
+                        consecutive_threshold=tandem_consecutive_threshold,
+                        consecutive_required=TANDEM_CONSECUTIVE_WINDOWS,
+                        genuine_max=calibrated_genuine_max,
+                        spoof_threshold=calibrated_threshold,
+                    )
+                    last_l2 = clip_prosody.update(prepared_win, sample_rate=TARGET_SAMPLE_RATE)
+                    fp_vec, fp_traits = extract_acoustic_fingerprint(
+                        prepared_win,
+                        stacked_features=stacked_feat,
+                        prosody_metrics=last_l2.get("metrics"),
+                        model_risk=float(res["risk_score"]),
+                        llr=float(res["llr"]),
+                        sample_rate=TARGET_SAMPLE_RATE,
+                        telephony=payload.telephony,
+                    )
+                    fp_vectors.append(np.asarray(fp_vec, dtype=np.float64))
+                    last_traits = fp_traits
+                    if float(res["risk_score"]) > peak_explain_risk:
+                        peak_explain_risk = float(res["risk_score"])
+                        rep_win_audio = prepared_win
+                        rep_stacked_feat = stacked_feat
+                else:
+                    silence_count += 1
+                window_results.append(
+                    {
+                        "window_index": idx,
+                        "window_sec": [start_s, end_s],
+                        "risk_score": round(res["risk_score"], 4),
+                        "llr": res["llr"],
+                        "is_silence": res["is_silence"],
+                        "rms": res["rms"],
+                        "label": res["label"],
+                        "inference_ms": round(res["inference_ms"], 2),
+                        "feature_ms": round(res["feature_ms"], 2),
+                        "model_ms": round(res["model_ms"], 2),
+                        "backend": res["backend"],
+                        "prosody_risk": round(float((last_l2 or {}).get("prosody_risk", 0.0)), 4),
+                        "prosody_notes": list((last_l2 or {}).get("notes") or []),
+                        "prosody_summary": str((last_l2 or {}).get("summary") or ""),
+                        "prosody_metrics": dict((last_l2 or {}).get("metrics") or {}),
+                    }
                 )
-                fp_vectors.append(np.asarray(fp_vec, dtype=np.float64))
-                last_traits = fp_traits
-            window_results.append(
-                {
-                    "window_index": idx,
-                    "window_sec": [start_s, end_s],
-                    "risk_score": round(res["risk_score"], 4),
-                    "llr": res["llr"],
-                    "is_silence": res["is_silence"],
-                    "rms": res["rms"],
-                    "label": res["label"],
-                    "inference_ms": round(res["inference_ms"], 2),
-                }
-            )
+        else:
+            active_windows = [
+                w for w in windows if float(np.sqrt(np.mean(w[0] ** 2))) >= detector.silence_rms_threshold
+            ]
+            chosen = active_windows if active_windows else windows
+            if len(chosen) > payload.max_windows:
+                indices = np.linspace(0, len(chosen) - 1, num=payload.max_windows, dtype=int)
+                chosen = [chosen[int(i)] for i in indices]
+
+            for idx, (win_audio, start_s, end_s) in enumerate(chosen):
+                res = detector.predict_window(win_audio, sample_rate=sr, telephony=payload.telephony, return_features=True)
+                prepared_win = res.pop("_window")
+                stacked_feat = res.pop("_stacked")
+                if not res["is_silence"]:
+                    agg_state = aggregator.update(res["llr"])
+                    last_l2 = clip_prosody.update(prepared_win, sample_rate=TARGET_SAMPLE_RATE)
+                    fp_vec, fp_traits = extract_acoustic_fingerprint(
+                        prepared_win,
+                        stacked_features=stacked_feat,
+                        prosody_metrics=last_l2.get("metrics"),
+                        model_risk=float(res["risk_score"]),
+                        llr=float(res["llr"]),
+                        sample_rate=TARGET_SAMPLE_RATE,
+                        telephony=payload.telephony,
+                    )
+                    fp_vectors.append(np.asarray(fp_vec, dtype=np.float64))
+                    last_traits = fp_traits
+                window_results.append(
+                    {
+                        "window_index": idx,
+                        "window_sec": [start_s, end_s],
+                        "risk_score": round(res["risk_score"], 4),
+                        "llr": res["llr"],
+                        "is_silence": res["is_silence"],
+                        "rms": res["rms"],
+                        "label": res["label"],
+                        "inference_ms": round(res["inference_ms"], 2),
+                    }
+                )
 
         if agg_state is None:
+            silence_fp = [round(float(1.0 / math.sqrt(32)), 5)] + [0.0] * 31
+            analysis_id = memory_store.cache_analysis(
+                fingerprint=silence_fp,
+                traits=["low energy / silence"],
+                predicted_label="real",
+                model_risk=0.0,
+                adjusted_risk=0.0,
+                llr=0.0,
+                source_type="file",
+                telephony=payload.telephony,
+                persist=True,
+            )
+            del audio, windows, fp_vectors
+            gc.collect()
             return {
+                "analysis_id": analysis_id,
                 "status": "silence",
                 "verdict": "SILENCE",
                 "calibrated_label": "silence",
@@ -620,11 +748,28 @@ def create_app(
                 "temperature": detector.temperature,
                 "backend": detector.backend,
                 "model_artifact": detector.int8_model_path.name,
+                "duration_sec": duration_sec,
+                "active_windows": 0,
+                "silence_windows": silence_count or len(window_results),
                 "windows_evaluated": len(window_results),
                 "windows": window_results,
+                "analysis_summary": {
+                    "predicted_label": "real",
+                    "model_score": 0.0,
+                    "llr": 0.0,
+                    "dominant_traits": ["low energy / silence"],
+                    "source_type": "file",
+                    "telephony": payload.telephony,
+                },
             }
 
         raw_clip_risk = float(agg_state["trimmed_p_spoof"])
+        if payload.include_details and agg_state.get("tandem_triggered"):
+            raw_clip_risk = max(
+                raw_clip_risk,
+                float(agg_state.get("ema_p_spoof", 0.0)),
+                float(agg_state.get("tandem_peak_p", 0.0)),
+            )
         if fp_vectors:
             mean_fp = np.mean(np.vstack(fp_vectors), axis=0)
             norm = float(np.linalg.norm(mean_fp))
@@ -633,23 +778,45 @@ def create_app(
             clip_fp = []
 
         pattern_match = memory_store.match_patterns(clip_fp, base_risk_score=raw_clip_risk)
-        clip_risk = float(pattern_match["adjusted_risk_score"]) if pattern_match["matched"] else raw_clip_risk
-        verdict = "SYNTHETIC_SPOOF" if clip_risk >= calibrated_threshold else "GENUINE"
-        cal_label = "synthetic_spoof" if clip_risk >= calibrated_threshold else "genuine"
+        if payload.include_details and agg_state.get("tandem_triggered"):
+            clip_risk = raw_clip_risk
+            tandem_rejected = True
+        else:
+            clip_risk = float(pattern_match["adjusted_risk_score"]) if pattern_match["matched"] else raw_clip_risk
+            tandem_rejected = False
+
+        verdict = "SYNTHETIC_SPOOF" if (tandem_rejected or clip_risk >= calibrated_threshold) else "GENUINE"
+        cal_label = "synthetic_spoof" if verdict == "SYNTHETIC_SPOOF" else "genuine"
         status = "high_risk" if verdict == "SYNTHETIC_SPOOF" else ("elevated_risk" if clip_risk >= calibrated_genuine_max else "trusted")
 
+        predicted_for_cache = "spoof" if verdict == "SYNTHETIC_SPOOF" else ("suspicious" if status == "elevated_risk" else "real")
         analysis_id = memory_store.cache_analysis(
             fingerprint=clip_fp,
             traits=last_traits,
-            predicted_label="spoof" if verdict == "SYNTHETIC_SPOOF" else ("suspicious" if status == "elevated_risk" else "real"),
+            predicted_label=predicted_for_cache,
             model_risk=raw_clip_risk,
             adjusted_risk=clip_risk,
             llr=float(agg_state["trimmed_mean_llr"]),
             source_type="file",
             telephony=payload.telephony,
+            persist=True,
         )
 
-        return {
+        explainability = (
+            explainer.explain_window(
+                window_audio=rep_win_audio,
+                stacked_features=rep_stacked_feat,
+                sample_rate=TARGET_SAMPLE_RATE,
+                telephony=payload.telephony,
+            )
+            if payload.include_details and rep_win_audio is not None and rep_stacked_feat is not None
+            else None
+        )
+
+        del audio, windows, fp_vectors, rep_win_audio, rep_stacked_feat
+        gc.collect()
+
+        resp: dict[str, Any] = {
             "analysis_id": analysis_id,
             "status": status,
             "verdict": verdict,
@@ -658,16 +825,40 @@ def create_app(
             "raw_risk_score": round(raw_clip_risk, 4),
             "risk_score": round(clip_risk, 4),
             "trimmed_mean_llr": agg_state["trimmed_mean_llr"],
+            "ema_llr": agg_state.get("ema_llr", agg_state["trimmed_mean_llr"]),
+            "ema_p_spoof": agg_state.get("ema_p_spoof", round(clip_risk, 4)),
+            "tandem_rejected": tandem_rejected,
             "calibrated_threshold": calibrated_threshold,
             "temperature": detector.temperature,
             "backend": detector.backend,
             "model_artifact": detector.int8_model_path.name,
-            "duration_sec": round(float(audio.size / sr), 3),
+            "duration_sec": duration_sec,
+            "active_windows": len(agg_state.get("active_llrs") or [w for w in window_results if not w.get("is_silence")]),
+            "silence_windows": silence_count,
             "windows_evaluated": len(window_results),
             "windows": window_results,
             "dominant_traits": last_traits,
             "pattern_match": pattern_match,
+            "analysis_summary": {
+                "predicted_label": predicted_for_cache,
+                "model_score": round(raw_clip_risk, 4),
+                "llr": float(agg_state["trimmed_mean_llr"]),
+                "dominant_traits": last_traits,
+                "fingerprint": clip_fp,
+                "source_type": "file",
+                "telephony": payload.telephony,
+            },
         }
+        if payload.include_details:
+            resp["layer2_prosody"] = last_l2
+            resp["explainability"] = explainability
+        return resp
+
+    @app.post("/api/score")
+    async def score_audio_clip(request: Request, payload: ClipScoreRequest) -> dict[str, Any]:
+        """Score an uploaded audio clip using evaluation-aligned windowing, temperature LLR, and calibration."""
+        _enforce_rate_limit(request, "inference", sec_cfg.inference_rpm)
+        return await asyncio.to_thread(_score_clip_sync, payload)
 
     @app.post("/api/feedback")
     def submit_verdict_feedback(
@@ -688,6 +879,7 @@ def create_app(
                 consent=payload.consent,
                 reviewer_token=token,
                 client_key=_client_key(request),
+                acoustic_summary=payload.acoustic_summary,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -700,7 +892,7 @@ def create_app(
         return memory_store.stats()
 
     @app.post("/api/export-report-pdf")
-    def export_report_pdf(request: Request, report: dict[str, Any]) -> Response:
+    async def export_report_pdf(request: Request, report: dict[str, Any]) -> Response:
         """Render a structured forensic verification PDF report."""
         _enforce_rate_limit(request, "export", sec_cfg.export_rpm)
         meta = dict(report.get("session_metadata") or {})
@@ -709,7 +901,7 @@ def create_app(
         meta["backend"] = sanitize_display_text(meta.get("backend"), fallback="onnx_int8", max_len=64)
         sanitized_report = {**report, "session_metadata": meta}
         try:
-            pdf_bytes = build_forensic_pdf_bytes(sanitized_report)
+            pdf_bytes = await asyncio.to_thread(build_forensic_pdf_bytes, sanitized_report)
         except Exception as exc:
             raise HTTPException(status_code=500, detail="Failed to generate PDF report.") from exc
         return Response(
@@ -850,16 +1042,18 @@ def create_app(
                 suspicious_max=calibrated_threshold,
             )
         calibrated_verdict = "SYNTHETIC_SPOOF" if (tandem_rejected or risk_score >= calibrated_threshold) else "GENUINE"
+        predicted_for_cache = "spoof" if verdict == "SYNTHETIC_SPOOF" else ("suspicious" if status == "elevated_risk" else "real")
         active_analysis_id = memory_store.cache_analysis(
             analysis_id=session_analysis_id,
             fingerprint=eval_fp,
             traits=win_traits,
-            predicted_label="spoof" if verdict == "SYNTHETIC_SPOOF" else ("suspicious" if status == "elevated_risk" else "real"),
+            predicted_label=predicted_for_cache,
             model_risk=raw_score,
             adjusted_risk=risk_score,
             llr=float(agg["trimmed_mean_llr"]),
             source_type="stream",
             telephony=telephony,
+            persist=True,
         )
         msg = {
             "type": "analysis_result",
@@ -877,6 +1071,15 @@ def create_app(
             "telephony": telephony,
             "dominant_traits": win_traits,
             "pattern_match": pattern_match,
+            "analysis_summary": {
+                "predicted_label": predicted_for_cache,
+                "model_score": round(raw_score, 4),
+                "llr": float(agg["trimmed_mean_llr"]),
+                "dominant_traits": win_traits,
+                "fingerprint": eval_fp,
+                "source_type": "stream",
+                "telephony": telephony,
+            },
             "layer1_acoustic": {
                 "risk_score": round(layer1["risk_score"], 4),
                 "llr": layer1["llr"],
@@ -971,15 +1174,17 @@ def create_app(
                         aggregator.reset()
                         sample_analysis_id = uuid.uuid4().hex[:16]
                         sample_fp_acc: list[np.ndarray] = []
-                        audio, sr = load_audio(sample_path, target_sr=TARGET_SAMPLE_RATE)
-                        windows = slice_sliding_windows(
+                        audio, sr = await asyncio.to_thread(load_audio, sample_path, target_sr=TARGET_SAMPLE_RATE)
+                        windows = await asyncio.to_thread(
+                            slice_sliding_windows,
                             audio,
                             sample_rate=sr,
                             window_sec=DEFAULT_WINDOW_SEC,
                             hop_sec=STREAM_HOP_SEC,
                         )
                         for win_audio, start_s, end_s in windows:
-                            result = _score_window(
+                            result = await asyncio.to_thread(
+                                _score_window,
                                 win_audio,
                                 sample_rate=sr,
                                 telephony=telephony,
@@ -995,6 +1200,8 @@ def create_app(
                             chunk_counter += 1
                             replayed_windows += 1
                             await asyncio.sleep(0.04)
+                        del audio, windows
+                        gc.collect()
 
                     await websocket.send_json(
                         {
@@ -1012,17 +1219,21 @@ def create_app(
                     continue
 
                 try:
-                    decode_base64_audio_bytes(str(audio_b64), max_bytes=sec_cfg.max_upload_bytes)
+                    raw_ws_bytes = await asyncio.to_thread(
+                        decode_base64_audio_bytes, str(audio_b64), max_bytes=sec_cfg.max_upload_bytes
+                    )
                 except UploadValidationError as exc:
                     await websocket.send_json({"type": "error", "detail": mask_error_detail(str(exc))})
                     continue
 
                 try:
                     sr = int(payload.get("sample_rate", TARGET_SAMPLE_RATE))
-                    decoded, decoded_sr = decode_audio_payload(audio_b64=audio_b64, sample_rate=sr)
+                    decoded, decoded_sr = await asyncio.to_thread(decode_audio_payload, audio_b64=audio_b64, sample_rate=sr)
                 except Exception:
                     await websocket.send_json({"type": "error", "detail": "Invalid audio chunk payload."})
                     continue
+                finally:
+                    del raw_ws_bytes
                 if decoded.size == 0:
                     await websocket.send_json({"type": "error", "detail": "Empty audio chunk"})
                     continue
@@ -1055,7 +1266,8 @@ def create_app(
                     start_sec = max(0.0, end_sec - (window_to_score.size / TARGET_SAMPLE_RATE))
                     win_range = [round(start_sec, 2), round(end_sec, 2)]
 
-                result = _score_window(
+                result = await asyncio.to_thread(
+                    _score_window,
                     window_to_score,
                     sample_rate=decoded_sr,
                     telephony=telephony,

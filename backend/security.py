@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import base64
+import gc
 import math
 import os
 import re
+import subprocess
 import tempfile
 import threading
 import time
@@ -17,8 +19,9 @@ from typing import Iterable
 from urllib.parse import unquote
 
 import numpy as np
+import soundfile as sf
 
-from ml.extract_features import TARGET_SAMPLE_RATE, load_audio
+from ml.extract_features import TARGET_SAMPLE_RATE, _find_ffmpeg_binary, load_audio
 
 ALLOWED_AUDIO_EXTENSIONS = {".wav", ".mp3", ".ogg", ".m4a", ".webm", ".flac"}
 FORBIDDEN_DIR_NAMES = frozenset(
@@ -110,8 +113,8 @@ class SecurityConfig:
         return cls(
             runtime_dir=resolved_runtime,
             allowed_origins=origins,
-            max_upload_bytes=max_upload_bytes or _env_int("VERITAS_MAX_UPLOAD_BYTES", 15 * 1024 * 1024),
-            max_audio_seconds=max_audio_seconds or _env_float("VERITAS_MAX_AUDIO_SECONDS", 120.0),
+            max_upload_bytes=max_upload_bytes or _env_int("VERITAS_MAX_UPLOAD_BYTES", 10 * 1024 * 1024),
+            max_audio_seconds=max_audio_seconds or _env_float("VERITAS_MAX_AUDIO_SECONDS", 60.0),
             temp_ttl_seconds=_env_float("VERITAS_TEMP_TTL_SECONDS", 300.0),
             rate_limit_enabled=bool(rate_limit_enabled),
             inference_rpm=inference_rpm or _env_int("VERITAS_RATE_LIMIT_INFERENCE", 60),
@@ -285,6 +288,62 @@ def decode_base64_audio_bytes(audio_b64: str, max_bytes: int) -> bytes:
     return raw_bytes
 
 
+def _duration_limit_error(max_duration_sec: float) -> UploadValidationError:
+    if abs(max_duration_sec - 60.0) < 0.01:
+        msg = "Audio duration exceeds the 60-second maximum limit."
+    else:
+        msg = f"Audio duration exceeds the {max_duration_sec:.0f}-second maximum limit."
+    return UploadValidationError(msg, status_code=400)
+
+
+def check_pcm_duration_bytes(byte_count: int, sample_rate: int, max_duration_sec: float) -> None:
+    """Reject oversized raw PCM16 payloads before decoding into float buffers."""
+    if sample_rate <= 0 or byte_count <= 0:
+        return
+    est_seconds = float((byte_count // 2) / sample_rate)
+    if est_seconds > max_duration_sec:
+        raise _duration_limit_error(max_duration_sec)
+
+
+def inspect_container_duration_seconds(file_path: Path) -> float | None:
+    """Read container duration from headers (soundfile/ffprobe) without decoding PCM into RAM."""
+    try:
+        info = sf.info(str(file_path))
+        if info.samplerate > 0 and info.frames > 0:
+            return float(info.duration)
+    except Exception:
+        pass
+
+    ffmpeg_bin = _find_ffmpeg_binary()
+    if ffmpeg_bin:
+        ffprobe_bin = str(Path(ffmpeg_bin).with_name("ffprobe.exe" if os.name == "nt" else "ffprobe"))
+        if Path(ffprobe_bin).is_file():
+            try:
+                res = subprocess.run(
+                    [
+                        ffprobe_bin,
+                        "-v",
+                        "error",
+                        "-show_entries",
+                        "format=duration",
+                        "-of",
+                        "default=noprint_wrappers=1:nokey=1",
+                        str(file_path),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                    check=False,
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    val = float(res.stdout.strip().splitlines()[0])
+                    if math.isfinite(val) and val > 0:
+                        return val
+            except Exception:
+                pass
+    return None
+
+
 def validate_and_decode_container(
     raw_bytes: bytes,
     claimed_filename: str | None,
@@ -292,7 +351,7 @@ def validate_and_decode_container(
     max_duration_sec: float,
     target_sr: int = TARGET_SAMPLE_RATE,
 ) -> tuple[np.ndarray, int, str]:
-    """Validate container magic bytes, decode inside sandbox, enforce duration limit, and clean up."""
+    """Validate container magic bytes, inspect header duration, decode inside sandbox, and clean up."""
     detected_ext = sniff_audio_format(raw_bytes)
     if detected_ext is None:
         raise UploadValidationError(
@@ -305,6 +364,10 @@ def validate_and_decode_container(
     temp_path = sandbox.allocate_temp_upload(detected_ext)
     try:
         temp_path.write_bytes(raw_bytes)
+        header_duration = inspect_container_duration_seconds(temp_path)
+        if header_duration is not None and header_duration > max_duration_sec:
+            gc.collect()
+            raise _duration_limit_error(max_duration_sec)
         try:
             audio, sr = load_audio(temp_path, target_sr=target_sr)
         except Exception as exc:
@@ -313,14 +376,15 @@ def validate_and_decode_container(
         temp_path.unlink(missing_ok=True)
 
     if audio.size == 0 or not np.all(np.isfinite(audio)):
+        del audio
+        gc.collect()
         raise UploadValidationError("Uploaded audio contains no valid samples.", status_code=400)
 
     duration_sec = float(audio.size / sr)
     if duration_sec > max_duration_sec:
-        raise UploadValidationError(
-            f"Audio duration ({duration_sec:.1f}s) exceeds maximum allowed limit ({max_duration_sec:.0f}s).",
-            status_code=413,
-        )
+        del audio
+        gc.collect()
+        raise _duration_limit_error(max_duration_sec)
 
     return audio, sr, safe_name
 

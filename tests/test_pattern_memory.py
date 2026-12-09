@@ -411,10 +411,63 @@ class TestPatternMemoryIntegration(unittest.TestCase):
                         msg = json.loads(await ws.recv())
                         self.assertEqual(msg["type"], "analysis_result")
                         self.assertIn("analysis_id", msg)
+                        self.assertIn("analysis_summary", msg)
                         self.assertIn("pattern_match", msg)
                         self.assertTrue(msg["pattern_match"]["matched"])
 
                 asyncio.run(_check_ws())
+
+                # Reviewer token with acoustic_summary succeeds even if analysis_id is absent after worker restart
+                recovered_fb = requests.post(
+                    f"{base_url}/api/feedback",
+                    headers={"X-Reviewer-Token": "veritas-test-reviewer"},
+                    json={
+                        "analysis_id": "post_restart_aid_99",
+                        "accurate": False,
+                        "actual_label": "real",
+                        "tag": "phone_call",
+                        "notes": "Recovered after container restart",
+                        "consent": True,
+                        "acoustic_summary": body1.get("analysis_summary"),
+                    },
+                    timeout=5.0,
+                )
+                self.assertEqual(recovered_fb.status_code, 200)
+                self.assertTrue(recovered_fb.json()["saved"])
+                self.assertEqual(recovered_fb.json()["status"], "active")
+
+    def test_analysis_id_persistence_and_60min_ttl(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = PatternMemoryConfig(
+                store_path=Path(tmpdir) / "patterns.json",
+                reviewer_token="rev-tok-persist",
+            )
+            self.assertGreaterEqual(cfg.cache_ttl_seconds, 3600.0)
+            store1 = PatternMemoryStore(cfg)
+            fp = [0.0] * FINGERPRINT_DIM
+            fp[0] = 1.0
+            aid = store1.cache_analysis(
+                fingerprint=fp,
+                traits=["low vocal entropy"],
+                predicted_label="real",
+                model_risk=0.28,
+                adjusted_risk=0.28,
+                llr=1.2,
+                persist=True,
+            )
+
+            # Simulate fresh worker loading from the same persistent store path
+            store2 = PatternMemoryStore(cfg)
+            self.assertIsNotNone(store2.get_analysis(aid))
+            res = store2.record_feedback(
+                analysis_id=aid,
+                accurate=False,
+                actual_label="spoof",
+                consent=True,
+                reviewer_token="rev-tok-persist",
+            )
+            self.assertTrue(res["saved"])
+            self.assertEqual(res["status"], "active")
 
 
 if __name__ == "__main__":
