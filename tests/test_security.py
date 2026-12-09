@@ -218,13 +218,16 @@ class TestSecurityIntegration(unittest.TestCase):
             cfg = SecurityConfig.from_env(runtime_dir=tmpdir, rate_limit_enabled=False)
             app = create_app(security_config=cfg)
             with _running_server(app) as base_url:
-                resp = requests.get(f"{base_url}/health", headers={"Origin": "http://localhost:8000"}, timeout=5.0)
+                resp = requests.get(f"{base_url}/api/status", headers={"Origin": "http://localhost:8000"}, timeout=5.0)
                 self.assertEqual(resp.status_code, 200)
                 self.assertEqual(resp.headers.get("cache-control"), "no-store")
                 self.assertEqual(resp.headers.get("x-content-type-options"), "nosniff")
                 self.assertEqual(resp.headers.get("x-frame-options"), "DENY")
                 self.assertEqual(resp.headers.get("referrer-policy"), "no-referrer")
-                self.assertIn("default-src 'self'", resp.headers.get("content-security-policy", ""))
+                csp = resp.headers.get("content-security-policy", "")
+                self.assertIn("default-src 'self'", csp)
+                self.assertIn("connect-src 'self' blob: ws: wss:", csp)
+                self.assertIn("media-src 'self' blob:", csp)
                 self.assertEqual(resp.headers.get("access-control-allow-origin"), "http://localhost:8000")
 
                 old_render_url = os.environ.get("RENDER_EXTERNAL_URL")

@@ -318,7 +318,7 @@ def create_app(
             "font-src 'self' https://fonts.gstatic.com data:; "
             "img-src 'self' data: blob:; "
             "media-src 'self' blob: data:; "
-            "connect-src 'self' ws: wss:; "
+            "connect-src 'self' blob: ws: wss:; "
             "object-src 'none'; "
             "frame-ancestors 'none'; "
             "base-uri 'self'",
@@ -390,8 +390,9 @@ def create_app(
     app.state.rate_limiter = rate_limiter
     app.state.pattern_store = memory_store
 
+    @app.api_route("/api/status", methods=["GET", "HEAD"])
     @app.api_route("/health", methods=["GET", "HEAD"])
-    def health() -> JSONResponse:
+    def service_status() -> JSONResponse:
         return JSONResponse(
             content={
                 "status": "ok",

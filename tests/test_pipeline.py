@@ -262,6 +262,16 @@ class TestFastAPIBackend(unittest.TestCase):
             self.assertIsNotNone(health)
             self.assertEqual(health["status"], "ok")
 
+            # Frontend client status route (/api/status) and platform/Render probes (/ and /health)
+            status_get = requests.get(f"{base_url}/api/status", timeout=2.0)
+            self.assertEqual(status_get.status_code, 200)
+            self.assertEqual(status_get.json()["status"], "ok")
+            self.assertEqual(status_get.headers.get("cache-control"), "no-store")
+
+            status_head = requests.head(f"{base_url}/api/status", timeout=2.0)
+            self.assertEqual(status_head.status_code, 200)
+            self.assertEqual(status_head.content, b"")
+
             # Platform/Render health probes send HEAD as well as GET on / and /health
             head_health = requests.head(f"{base_url}/health", timeout=2.0)
             self.assertEqual(head_health.status_code, 200)
