@@ -548,16 +548,16 @@ async function fetchHealth({ background = false } = {}) {
   const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
   const timeoutId = controller ? setTimeout(() => controller.abort(), 15000) : null;
   try {
-    const res = await fetch("/health", {
+    const res = await fetch("/api/status", {
       cache: "no-store",
       signal: controller ? controller.signal : undefined,
     });
     if (!res.ok) {
-      throw new Error(`Health check returned HTTP ${res.status}`);
+      throw new Error(`Status check returned HTTP ${res.status}`);
     }
     const data = await res.json();
     if (!data || data.status !== "ok") {
-      throw new Error("Unexpected /health payload");
+      throw new Error("Unexpected /api/status payload");
     }
     state.modelBackend = data.backend || "onnx_int8";
     state.modelArtifact =
