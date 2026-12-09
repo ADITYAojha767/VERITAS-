@@ -1,6 +1,9 @@
-# VERITAS — Vocal Entropy & Real-time Inference Toolkit for Audio Security
+# VERITAS — Voice Examination & Real-time Integrity Tracking for Audio Spoofing
 
-**VERITAS** (**Vocal Entropy & Real-time Inference Toolkit for Audio Security**) is a local-first audio authenticity and voice-cloning detection prototype built around a quantized **INT8 ONNX** `LCNNResNet` acoustic/phase classifier with temperature calibration, wrapped in a **FastAPI** backend and web console.
+**VERITAS** (**Voice Examination & Real-time Integrity Tracking for Audio Spoofing**) is an audio authenticity and voice-cloning detection prototype built around a quantized **INT8 ONNX** `LCNNResNet` acoustic/phase classifier with temperature calibration, wrapped in a **FastAPI** backend and web console.
+
+- **Live Demo:** https://veritas-ho2w.onrender.com *(hosted on Render; free-tier instances may take ~30–60s on cold wake-up)*
+- **Forensic Report View:** https://veritas-ho2w.onrender.com/report
 
 It scores audio over `16 kHz` sliding windows (with silence gating, trimmed-mean LLR aggregation, EMA smoothing, and a high-confidence tandem gate), tracks rolling prosody cues, supports interactive spoken challenge-response prompts, and exports structured forensic JSON and PDF reports.
 
