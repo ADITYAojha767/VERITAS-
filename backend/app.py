@@ -373,26 +373,29 @@ def create_app(
     app.state.rate_limiter = rate_limiter
 
     @app.api_route("/health", methods=["GET", "HEAD"])
-    def health() -> dict[str, Any]:
-        return {
-            "status": "ok",
-            "model_loaded": detector.session is not None,
-            "backend": detector.backend,
-            "model_artifact": detector.int8_model_path.name,
-            "calibration_loaded": detector.calibration_loaded,
-            "explain_method": "grad_cam" if explainer.torch_model is not None else "spectral_phase_fallback",
-            "sample_rate": TARGET_SAMPLE_RATE,
-            "window_sec": DEFAULT_WINDOW_SEC,
-            "hop_sec": STREAM_HOP_SEC,
-            "temperature": detector.temperature,
-            "calibrated_threshold": detector.threshold,
-            "calibrated_genuine_max": calibrated_genuine_max,
-            "tandem_l1_reject_threshold": tandem_threshold,
-            "tandem_consecutive_threshold": tandem_consecutive_threshold,
-            "tandem_consecutive_windows": TANDEM_CONSECUTIVE_WINDOWS,
-            "silence_rms_threshold": detector.silence_rms_threshold,
-            "active_challenges": challenge_manager.active_count,
-        }
+    def health() -> JSONResponse:
+        return JSONResponse(
+            content={
+                "status": "ok",
+                "model_loaded": detector.session is not None,
+                "backend": detector.backend,
+                "model_artifact": detector.int8_model_path.name,
+                "calibration_loaded": detector.calibration_loaded,
+                "explain_method": "grad_cam" if explainer.torch_model is not None else "spectral_phase_fallback",
+                "sample_rate": TARGET_SAMPLE_RATE,
+                "window_sec": DEFAULT_WINDOW_SEC,
+                "hop_sec": STREAM_HOP_SEC,
+                "temperature": detector.temperature,
+                "calibrated_threshold": detector.threshold,
+                "calibrated_genuine_max": calibrated_genuine_max,
+                "tandem_l1_reject_threshold": tandem_threshold,
+                "tandem_consecutive_threshold": tandem_consecutive_threshold,
+                "tandem_consecutive_windows": TANDEM_CONSECUTIVE_WINDOWS,
+                "silence_rms_threshold": detector.silence_rms_threshold,
+                "active_challenges": challenge_manager.active_count,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.api_route("/", methods=["GET", "HEAD"])
     def serve_dashboard() -> FileResponse:
@@ -780,7 +783,14 @@ def create_app(
 
         try:
             while True:
-                payload = await websocket.receive_json()
+                try:
+                    payload = await websocket.receive_json()
+                except (WebSocketDisconnect, RuntimeError):
+                    return
+                except Exception:
+                    await websocket.send_json({"type": "error", "detail": "Invalid WebSocket JSON payload."})
+                    continue
+
                 if sec_cfg.rate_limit_enabled:
                     allowed, retry_after = rate_limiter.check(ws_client, "ws_message", sec_cfg.ws_messages_rpm)
                     if not allowed:
@@ -790,6 +800,10 @@ def create_app(
                         continue
                 if not isinstance(payload, dict):
                     await websocket.send_json({"type": "error", "detail": "Expected JSON object payload"})
+                    continue
+
+                if payload.get("type") == "ping":
+                    await websocket.send_json({"type": "pong"})
                     continue
 
                 if payload.get("reset_session") or payload.get("type") == "reset_session":

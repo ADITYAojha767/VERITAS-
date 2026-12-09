@@ -266,6 +266,7 @@ class TestFastAPIBackend(unittest.TestCase):
             head_health = requests.head(f"{base_url}/health", timeout=2.0)
             self.assertEqual(head_health.status_code, 200)
             self.assertEqual(head_health.content, b"")
+            self.assertEqual(head_health.headers.get("cache-control"), "no-store")
 
             get_root = requests.get(f"{base_url}/", timeout=2.0)
             self.assertEqual(get_root.status_code, 200)
@@ -386,6 +387,14 @@ class TestFastAPIBackend(unittest.TestCase):
                     self.assertIn("layer1_acoustic", msg)
                     self.assertIn("layer2_prosody", msg)
                     self.assertIn("explainability", msg)
+
+                    await ws.send(json.dumps({"type": "ping"}))
+                    pong = json.loads(await ws.recv())
+                    self.assertEqual(pong["type"], "pong")
+
+                    await ws.send("not-valid-json")
+                    err_msg = json.loads(await ws.recv())
+                    self.assertEqual(err_msg["type"], "error")
 
                     await ws.send(json.dumps({"type": "reset_session"}))
                     ack = json.loads(await ws.recv())

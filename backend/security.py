@@ -82,7 +82,14 @@ class SecurityConfig:
             "VERITAS_ALLOWED_ORIGINS",
             "http://127.0.0.1:8000,http://localhost:8000",
         )
-        origins = tuple(o.strip() for o in raw_origins.split(",") if o.strip())
+        origins_list = [o.strip().rstrip("/") for o in raw_origins.split(",") if o.strip()]
+        for env_key, prefix in (("RENDER_EXTERNAL_URL", ""), ("RENDER_EXTERNAL_HOSTNAME", "https://")):
+            val = os.getenv(env_key, "").strip().rstrip("/")
+            if val:
+                candidate = val if val.startswith(("http://", "https://")) else f"{prefix}{val}"
+                if candidate not in origins_list:
+                    origins_list.append(candidate)
+        origins = tuple(origins_list)
 
         def _env_int(name: str, default: int) -> int:
             try:
@@ -109,7 +116,7 @@ class SecurityConfig:
             rate_limit_enabled=bool(rate_limit_enabled),
             inference_rpm=inference_rpm or _env_int("VERITAS_RATE_LIMIT_INFERENCE", 60),
             export_rpm=export_rpm or _env_int("VERITAS_RATE_LIMIT_EXPORT", 15),
-            ws_messages_rpm=_env_int("VERITAS_WS_MAX_MESSAGES_PER_MIN", 240),
+            ws_messages_rpm=_env_int("VERITAS_WS_MAX_MESSAGES_PER_MIN", 600),
         )
 
 

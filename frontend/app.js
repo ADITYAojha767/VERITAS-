@@ -41,6 +41,11 @@ function sanitizeDownloadFilename(value, fallback = "audio_upload.wav", maxLen =
 const state = {
   ws: null,
   wsConnected: false,
+  wsConnectPromise: null,
+  wsKeepaliveTimer: null,
+  healthReady: false,
+  healthFailCount: 0,
+  healthRetryTimer: null,
   micActive: false,
   audioCtx: null,
   mediaStream: null,
@@ -369,10 +374,45 @@ function getWsUrl() {
   return `${proto}//${window.location.host}/ws/stream`;
 }
 
-async function fetchHealth() {
+function setConnectionStatus(status, label) {
+  if (!els.healthDot || !els.healthText) return;
+  if (status === "ok") {
+    els.healthDot.className = "dot ok";
+    els.healthText.textContent = label || (state.modelBackend === "onnx_int8" ? "Ready · INT8 ONNX" : "Ready · ONNX");
+  } else if (status === "connecting") {
+    els.healthDot.className = "dot";
+    els.healthText.textContent = label || "Connecting...";
+  } else {
+    els.healthDot.className = "dot error";
+    els.healthText.textContent = label || "Server offline";
+  }
+}
+
+function scheduleHealthRetry() {
+  if (state.healthRetryTimer) return;
+  const delays = [2000, 4000, 8000, 15000];
+  const delayMs = delays[Math.min(Math.max(0, state.healthFailCount - 1), delays.length - 1)];
+  state.healthRetryTimer = setTimeout(() => {
+    state.healthRetryTimer = null;
+    fetchHealth({ background: true });
+  }, delayMs);
+}
+
+async function fetchHealth({ background = false } = {}) {
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timeoutId = controller ? setTimeout(() => controller.abort(), 15000) : null;
   try {
-    const res = await fetch("/health");
+    const res = await fetch("/health", {
+      cache: "no-store",
+      signal: controller ? controller.signal : undefined,
+    });
+    if (!res.ok) {
+      throw new Error(`Health check returned HTTP ${res.status}`);
+    }
     const data = await res.json();
+    if (!data || data.status !== "ok") {
+      throw new Error("Unexpected /health payload");
+    }
     state.modelBackend = data.backend || "onnx_int8";
     state.modelArtifact =
       data.model_artifact ||
@@ -406,28 +446,100 @@ async function fetchHealth() {
       state.tandemConsecWindows = data.tandem_consecutive_windows;
     }
     recomputeCalibrationViews();
-    els.healthDot.className = "dot ok";
-    els.healthText.textContent = "Ready · INT8 ONNX";
+    state.healthReady = true;
+    state.healthFailCount = 0;
+    if (state.healthRetryTimer) {
+      clearTimeout(state.healthRetryTimer);
+      state.healthRetryTimer = null;
+    }
+    setConnectionStatus("ok", state.modelBackend === "onnx_int8" ? "Ready · INT8 ONNX" : "Ready · ONNX");
+    if (!background) {
+      ensureWebSocket().catch(() => {});
+    }
   } catch (err) {
-    els.healthDot.className = "dot error";
-    els.healthText.textContent = "Server offline";
+    state.healthReady = false;
+    state.healthFailCount += 1;
+    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+      setConnectionStatus("ok");
+    } else if (state.healthFailCount <= 2 && !background) {
+      setConnectionStatus("connecting", "Connecting...");
+    } else {
+      setConnectionStatus("error", "Server offline");
+    }
+    scheduleHealthRetry();
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
   }
+}
+
+function startWsKeepalive() {
+  if (state.wsKeepaliveTimer) clearInterval(state.wsKeepaliveTimer);
+  state.wsKeepaliveTimer = setInterval(() => {
+    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+      try {
+        state.ws.send(JSON.stringify({ type: "ping" }));
+      } catch (e) {}
+    }
+  }, 25000);
 }
 
 function ensureWebSocket() {
   if (state.ws && state.ws.readyState === WebSocket.OPEN) {
     return Promise.resolve(state.ws);
   }
-  return new Promise((resolve, reject) => {
+  if (state.wsConnectPromise) {
+    return state.wsConnectPromise;
+  }
+  state.wsConnectPromise = new Promise((resolve, reject) => {
+    let settled = false;
     const ws = new WebSocket(getWsUrl());
+    const connectTimer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      state.wsConnectPromise = null;
+      try { ws.close(); } catch (e) {}
+      reject(new Error("WebSocket handshake timed out"));
+    }, 15000);
+
     ws.onopen = () => {
+      clearTimeout(connectTimer);
       state.ws = ws;
       state.wsConnected = true;
-      resolve(ws);
+      state.wsConnectPromise = null;
+      startWsKeepalive();
+      setConnectionStatus("ok");
+      if (!state.healthReady) {
+        fetchHealth({ background: true });
+      }
+      if (!settled) {
+        settled = true;
+        resolve(ws);
+      }
     };
-    ws.onerror = (err) => reject(err);
+    ws.onerror = (err) => {
+      clearTimeout(connectTimer);
+      state.wsConnectPromise = null;
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    };
     ws.onclose = () => {
+      clearTimeout(connectTimer);
+      if (state.ws === ws) {
+        state.ws = null;
+      }
       state.wsConnected = false;
+      state.wsConnectPromise = null;
+      if (state.wsKeepaliveTimer) {
+        clearInterval(state.wsKeepaliveTimer);
+        state.wsKeepaliveTimer = null;
+      }
+      if (!settled) {
+        settled = true;
+        reject(new Error("WebSocket closed before opening"));
+      }
+      fetchHealth({ background: true });
     };
     ws.onmessage = (event) => {
       try {
@@ -438,10 +550,15 @@ function ensureWebSocket() {
       }
     };
   });
+  return state.wsConnectPromise;
 }
 
 function handleServerMessage(msg) {
-  if (msg.type === "session_reset") {
+  if (msg.type === "pong" || msg.type === "session_reset") {
+    return;
+  }
+  if (msg.type === "error") {
+    console.warn("VERITAS WebSocket notice:", msg.detail || "unknown error");
     return;
   }
   if (msg.type === "buffering") {
@@ -2519,8 +2636,12 @@ if (els.btnThresholdsToggle && els.calibrationDrawer) {
   });
 }
 
-// Initial render
+// Initial render + connection lifecycle listeners
+window.addEventListener("online", () => fetchHealth({ background: true }));
+window.addEventListener("focus", () => {
+  if (!state.healthReady) fetchHealth({ background: true });
+});
 applyTheme(isDarkTheme() ? "dark" : "light", false);
-fetchHealth();
 clearSessionState();
 recomputeCalibrationViews();
+fetchHealth();

@@ -220,11 +220,23 @@ class TestSecurityIntegration(unittest.TestCase):
             with _running_server(app) as base_url:
                 resp = requests.get(f"{base_url}/health", headers={"Origin": "http://localhost:8000"}, timeout=5.0)
                 self.assertEqual(resp.status_code, 200)
+                self.assertEqual(resp.headers.get("cache-control"), "no-store")
                 self.assertEqual(resp.headers.get("x-content-type-options"), "nosniff")
                 self.assertEqual(resp.headers.get("x-frame-options"), "DENY")
                 self.assertEqual(resp.headers.get("referrer-policy"), "no-referrer")
                 self.assertIn("default-src 'self'", resp.headers.get("content-security-policy", ""))
                 self.assertEqual(resp.headers.get("access-control-allow-origin"), "http://localhost:8000")
+
+                old_render_url = os.environ.get("RENDER_EXTERNAL_URL")
+                try:
+                    os.environ["RENDER_EXTERNAL_URL"] = "https://veritas-ho2w.onrender.com"
+                    render_cfg = SecurityConfig.from_env(runtime_dir=tmpdir)
+                    self.assertIn("https://veritas-ho2w.onrender.com", render_cfg.allowed_origins)
+                finally:
+                    if old_render_url is None:
+                        os.environ.pop("RENDER_EXTERNAL_URL", None)
+                    else:
+                        os.environ["RENDER_EXTERNAL_URL"] = old_render_url
 
                 evil_cors = requests.options(
                     f"{base_url}/health",
