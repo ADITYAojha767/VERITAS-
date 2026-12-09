@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import os
 import threading
 import time
@@ -28,6 +29,7 @@ DEFAULT_PATTERN_STORE_PATH = PROJECT_ROOT / "data" / "hard_case_patterns.json"
 DEFAULT_DOTENV_PATH = PROJECT_ROOT / ".env"
 SUPABASE_PATTERNS_TABLE = "hard_case_patterns"
 FINGERPRINT_DIM = 32
+logger = logging.getLogger(__name__)
 
 
 def _load_dotenv_defaults(dotenv_path: Path = DEFAULT_DOTENV_PATH) -> None:
@@ -468,7 +470,12 @@ class PatternMemoryStore:
             with urllib.request.urlopen(req, timeout=4.0) as resp:
                 rows = json.loads(resp.read().decode("utf-8"))
                 return rows if isinstance(rows, list) else None
-        except Exception:
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace")[:240]
+            logger.warning("Supabase GET %s failed (%s): %s", SUPABASE_PATTERNS_TABLE, exc.code, err_body)
+            return None
+        except Exception as exc:
+            logger.warning("Supabase GET %s unavailable: %s", SUPABASE_PATTERNS_TABLE, exc)
             return None
 
     def _push_supabase_async(self, entry: dict[str, Any], is_update: bool = False) -> None:
@@ -502,8 +509,11 @@ class PatternMemoryStore:
             try:
                 with urllib.request.urlopen(req, timeout=4.0):
                     pass
-            except Exception:
-                pass
+            except urllib.error.HTTPError as exc:
+                err_body = exc.read().decode("utf-8", errors="replace")[:240]
+                logger.warning("Supabase %s %s failed (%s): %s", method, SUPABASE_PATTERNS_TABLE, exc.code, err_body)
+            except Exception as exc:
+                logger.warning("Supabase %s %s failed: %s", method, SUPABASE_PATTERNS_TABLE, exc)
 
         threading.Thread(target=_worker, daemon=True).start()
 
