@@ -60,7 +60,7 @@ class PatternMemoryConfig:
     max_patterns: int = 2000
     cache_max_entries: int = 512
     cache_ttl_seconds: float = 1800.0
-    similarity_threshold: float = 0.86
+    similarity_threshold: float = 0.95
     max_confidence_adjustment: float = 0.14
     consensus_threshold: int = 3
     reviewer_token: str | None = None
@@ -109,7 +109,7 @@ class PatternMemoryConfig:
             similarity_threshold=(
                 float(similarity_threshold)
                 if similarity_threshold is not None
-                else _env_float("VERITAS_PATTERN_MATCH_THRESHOLD", 0.86, lo=0.5, hi=0.99)
+                else _env_float("VERITAS_PATTERN_MATCH_THRESHOLD", 0.95, lo=0.5, hi=0.99)
             ),
             max_confidence_adjustment=(
                 float(max_confidence_adjustment)

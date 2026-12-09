@@ -99,7 +99,7 @@ class TestPatternMemoryUnit(unittest.TestCase):
             cfg = PatternMemoryConfig(
                 store_path=store_path,
                 max_patterns=3,
-                similarity_threshold=0.86,
+                similarity_threshold=0.95,
                 max_confidence_adjustment=0.14,
                 consensus_threshold=2,
                 reviewer_token="secret-reviewer-key",
@@ -319,7 +319,7 @@ class TestPatternMemoryIntegration(unittest.TestCase):
             mem_cfg = PatternMemoryConfig(
                 store_path=Path(tmpdir) / "hard_case_patterns.json",
                 reviewer_token="veritas-test-reviewer",
-                similarity_threshold=0.86,
+                similarity_threshold=0.95,
                 max_confidence_adjustment=0.14,
             )
             store = PatternMemoryStore(mem_cfg)
@@ -401,7 +401,7 @@ class TestPatternMemoryIntegration(unittest.TestCase):
                 ).json()
                 self.assertTrue(score2["pattern_match"]["matched"])
                 self.assertEqual(score2["pattern_match"]["matched_pattern_count"], 1)
-                self.assertGreaterEqual(score2["pattern_match"]["similarity"], 0.86)
+                self.assertGreaterEqual(score2["pattern_match"]["similarity"], 0.95)
                 self.assertGreater(score2["pattern_match"]["confidence_adjustment"], 0.0)
 
                 # WebSocket /ws/stream also returns analysis_id and pattern_match metadata
