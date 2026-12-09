@@ -271,7 +271,7 @@ def create_app(
         CORSMiddleware,
         allow_origins=list(sec_cfg.allowed_origins),
         allow_credentials=False,
-        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_methods=["GET", "HEAD", "POST", "OPTIONS"],
         allow_headers=["Content-Type"],
     )
 
@@ -372,7 +372,7 @@ def create_app(
     app.state.sandbox = sandbox
     app.state.rate_limiter = rate_limiter
 
-    @app.get("/health")
+    @app.api_route("/health", methods=["GET", "HEAD"])
     def health() -> dict[str, Any]:
         return {
             "status": "ok",
@@ -394,7 +394,7 @@ def create_app(
             "active_challenges": challenge_manager.active_count,
         }
 
-    @app.get("/")
+    @app.api_route("/", methods=["GET", "HEAD"])
     def serve_dashboard() -> FileResponse:
         index_path = FRONTEND_DIR / "index.html"
         if not index_path.is_file():

@@ -262,6 +262,19 @@ class TestFastAPIBackend(unittest.TestCase):
             self.assertIsNotNone(health)
             self.assertEqual(health["status"], "ok")
 
+            # Platform/Render health probes send HEAD as well as GET on / and /health
+            head_health = requests.head(f"{base_url}/health", timeout=2.0)
+            self.assertEqual(head_health.status_code, 200)
+            self.assertEqual(head_health.content, b"")
+
+            get_root = requests.get(f"{base_url}/", timeout=2.0)
+            self.assertEqual(get_root.status_code, 200)
+            self.assertIn("VERITAS", get_root.text)
+
+            head_root = requests.head(f"{base_url}/", timeout=2.0)
+            self.assertEqual(head_root.status_code, 200)
+            self.assertEqual(head_root.content, b"")
+
             ch = requests.post(f"{base_url}/challenge/issue", json={"ttl_seconds": 60}, timeout=3.0).json()
             human = generate_human_like_clip(duration_sec=2.0, sample_rate=TARGET_SAMPLE_RATE)
             wav_b64 = _encode_wav_b64(human)
