@@ -26,6 +26,7 @@ import uvicorn
 import websockets
 
 from backend.app import EVAL_HOP_SEC, TRIM_FRACTION, SessionLLRAggregator, compute_calibrated_genuine_max, create_app
+from backend.pattern_memory import PatternMemoryConfig, PatternMemoryStore
 from ml.extract_features import DEFAULT_WINDOW_SEC, TARGET_SAMPLE_RATE, load_audio, slice_sliding_windows
 from ml.generate_test_sample import generate_human_like_clip, generate_synthetic_like_clip
 from ml.inference import DEFAULT_ARTIFACTS_DIR, VeritasDetector, load_calibration_config
@@ -102,7 +103,12 @@ class TestBackendProductionIntegration(unittest.TestCase):
 
     def test_live_api_real_clips_calibration_alignment_http_and_ws(self) -> None:
         cal = load_calibration_config(DEFAULT_ARTIFACTS_DIR / "calibration.json")
-        prod_app = create_app(artifacts_dir=DEFAULT_ARTIFACTS_DIR)
+        pm_tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(pm_tmpdir.cleanup)
+        isolated_store = PatternMemoryStore(
+            PatternMemoryConfig(store_path=Path(pm_tmpdir.name) / "patterns.json", supabase_url=None, supabase_key=None)
+        )
+        prod_app = create_app(artifacts_dir=DEFAULT_ARTIFACTS_DIR, pattern_store=isolated_store)
 
         genuine_path = _select_prepared_test_clip("genuine")
         spoof_path = _select_prepared_test_clip("synthetic_spoof")

@@ -92,6 +92,10 @@ const state = {
   challengeTimer: null,
   lastChallengeResult: null,
   lastHeatmapPayload: null,
+  currentAnalysisId: null,
+  latestPatternMatch: null,
+  selectedActualLabel: null,
+  feedbackSubmitted: false,
   toastTimer: null,
 };
 
@@ -118,6 +122,23 @@ const els = {
   btnOpenReport: document.getElementById("btn-open-report"),
   btnCopySummary: document.getElementById("btn-copy-summary"),
   copyToast: document.getElementById("copy-toast"),
+  patternMatchNote: document.getElementById("pattern-match-note"),
+  patternMatchBadge: document.getElementById("pattern-match-badge"),
+  patternMatchText: document.getElementById("pattern-match-text"),
+  feedbackCard: document.getElementById("feedback-card"),
+  patternStatsPill: document.getElementById("pattern-stats-pill"),
+  btnFeedbackAccurate: document.getElementById("btn-feedback-accurate"),
+  btnFeedbackMissed: document.getElementById("btn-feedback-missed"),
+  feedbackStatus: document.getElementById("feedback-status"),
+  feedbackDetailPanel: document.getElementById("feedback-detail-panel"),
+  btnActualReal: document.getElementById("btn-actual-real"),
+  btnActualSpoof: document.getElementById("btn-actual-spoof"),
+  feedbackTag: document.getElementById("feedback-tag"),
+  feedbackNotes: document.getElementById("feedback-notes"),
+  feedbackReviewerToken: document.getElementById("feedback-reviewer-token"),
+  feedbackConsent: document.getElementById("feedback-consent"),
+  btnFeedbackCancel: document.getElementById("btn-feedback-cancel"),
+  btnFeedbackSubmit: document.getElementById("btn-feedback-submit"),
   calibrationTitle: document.getElementById("calibration-title"),
   calibrationPill: document.getElementById("calibration-pill"),
   calPillThr: document.getElementById("cal-pill-thr"),
@@ -374,6 +395,131 @@ function getWsUrl() {
   return `${proto}//${window.location.host}/ws/stream`;
 }
 
+function renderPatternMatchBanner(patternMatch) {
+  if (!els.patternMatchNote || !els.patternMatchBadge || !els.patternMatchText) return;
+  if (!patternMatch || !patternMatch.matched) {
+    els.patternMatchNote.hidden = true;
+    els.patternMatchText.textContent = "";
+    return;
+  }
+  const simPct = `${(Number(patternMatch.similarity || 0) * 100).toFixed(1)}%`;
+  const deltaVal = Number(patternMatch.confidence_adjustment || 0) * 100;
+  const deltaStr = `${deltaVal >= 0 ? "+" : ""}${deltaVal.toFixed(1)}%`;
+  els.patternMatchBadge.textContent = `Pattern Match · ${simPct} (${deltaStr})`;
+  els.patternMatchText.textContent = sanitizeDisplayText(
+    patternMatch.pattern_note || "Matched stored acoustic failure pattern.",
+    "Matched stored acoustic failure pattern.",
+    200
+  );
+  els.patternMatchNote.hidden = false;
+}
+
+function resetFeedbackUI() {
+  state.selectedActualLabel = null;
+  state.feedbackSubmitted = false;
+  if (els.feedbackDetailPanel) els.feedbackDetailPanel.hidden = true;
+  if (els.btnActualReal) els.btnActualReal.classList.remove("is-selected");
+  if (els.btnActualSpoof) els.btnActualSpoof.classList.remove("is-selected");
+  if (els.feedbackNotes) els.feedbackNotes.value = "";
+  if (els.feedbackConsent) els.feedbackConsent.checked = false;
+  if (els.btnFeedbackSubmit) els.btnFeedbackSubmit.disabled = true;
+  if (els.btnFeedbackAccurate) els.btnFeedbackAccurate.disabled = false;
+  if (els.btnFeedbackMissed) els.btnFeedbackMissed.disabled = false;
+  if (els.feedbackStatus) {
+    els.feedbackStatus.hidden = true;
+    els.feedbackStatus.className = "feedback-status";
+    els.feedbackStatus.textContent = "";
+  }
+  if (els.feedbackCard) {
+    els.feedbackCard.hidden = !state.currentAnalysisId;
+  }
+}
+
+async function fetchPatternStats() {
+  if (!els.patternStatsPill) return;
+  try {
+    const res = await fetch("/api/patterns/stats", { cache: "no-store" });
+    if (!res.ok) return;
+    const stats = await res.json();
+    const active = Number(stats.active_patterns || 0);
+    const pending = Number(stats.pending_patterns || 0);
+    els.patternStatsPill.textContent =
+      pending > 0 ? `Memory: ${active} active · ${pending} pending` : `Memory: ${active} active`;
+  } catch (e) {}
+}
+
+function updateFeedbackSubmitState() {
+  if (!els.btnFeedbackSubmit) return;
+  const hasLabel = state.selectedActualLabel === "real" || state.selectedActualLabel === "spoof";
+  const hasConsent = Boolean(els.feedbackConsent && els.feedbackConsent.checked);
+  els.btnFeedbackSubmit.disabled = !(hasLabel && hasConsent && state.currentAnalysisId);
+}
+
+async function submitVerdictFeedback({ accurate }) {
+  if (!state.currentAnalysisId) return;
+  if (els.btnFeedbackAccurate) els.btnFeedbackAccurate.disabled = true;
+  if (els.btnFeedbackMissed) els.btnFeedbackMissed.disabled = true;
+  if (els.btnFeedbackSubmit) els.btnFeedbackSubmit.disabled = true;
+
+  const tokenVal = els.feedbackReviewerToken ? els.feedbackReviewerToken.value.trim() : "";
+  const body = {
+    analysis_id: state.currentAnalysisId,
+    accurate: Boolean(accurate),
+    actual_label: accurate ? null : state.selectedActualLabel,
+    tag: accurate ? null : (els.feedbackTag ? els.feedbackTag.value : "hard_case"),
+    notes: accurate ? null : (els.feedbackNotes ? els.feedbackNotes.value.trim() : ""),
+    consent: accurate ? false : Boolean(els.feedbackConsent && els.feedbackConsent.checked),
+    reviewer_token: tokenVal || null,
+  };
+
+  try {
+    const res = await fetch("/api/feedback", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.detail || `Feedback failed (${res.status})`);
+    }
+    state.feedbackSubmitted = true;
+    if (els.feedbackDetailPanel) els.feedbackDetailPanel.hidden = true;
+    if (els.feedbackStatus) {
+      els.feedbackStatus.hidden = false;
+      if (data.status === "confirmed_accurate") {
+        els.feedbackStatus.className = "feedback-status";
+        els.feedbackStatus.textContent = "Thanks — verdict confirmed.";
+      } else if (data.status === "active") {
+        els.feedbackStatus.className = "feedback-status";
+        const traits = Array.isArray(data.dominant_traits) && data.dominant_traits.length
+          ? ` (${data.dominant_traits.join(", ")})`
+          : "";
+        els.feedbackStatus.textContent = `Saved as active pattern${traits}.`;
+      } else {
+        els.feedbackStatus.className = "feedback-status pending";
+        els.feedbackStatus.textContent = "Saved as pending review (anti-poisoning queue).";
+      }
+    }
+    if (data.stats && els.patternStatsPill) {
+      const active = Number(data.stats.active_patterns || 0);
+      const pending = Number(data.stats.pending_patterns || 0);
+      els.patternStatsPill.textContent =
+        pending > 0 ? `Memory: ${active} active · ${pending} pending` : `Memory: ${active} active`;
+    } else {
+      fetchPatternStats();
+    }
+  } catch (err) {
+    if (els.btnFeedbackAccurate) els.btnFeedbackAccurate.disabled = false;
+    if (els.btnFeedbackMissed) els.btnFeedbackMissed.disabled = false;
+    updateFeedbackSubmitState();
+    if (els.feedbackStatus) {
+      els.feedbackStatus.hidden = false;
+      els.feedbackStatus.className = "feedback-status error";
+      els.feedbackStatus.textContent = sanitizeDisplayText(err.message || "Could not submit feedback.", "Could not submit feedback.", 120);
+    }
+  }
+}
+
 function setConnectionStatus(status, label) {
   if (!els.healthDot || !els.healthText) return;
   if (status === "ok") {
@@ -453,6 +599,7 @@ async function fetchHealth({ background = false } = {}) {
       state.healthRetryTimer = null;
     }
     setConnectionStatus("ok", state.modelBackend === "onnx_int8" ? "Ready · INT8 ONNX" : "Ready · ONNX");
+    fetchPatternStats();
     if (!background) {
       ensureWebSocket().catch(() => {});
     }
@@ -819,6 +966,16 @@ function updateDashboard(msg) {
   }
 
   state.windowsAnalyzed += 1;
+  if (msg.analysis_id) {
+    state.currentAnalysisId = String(msg.analysis_id);
+    if (els.feedbackCard && !state.feedbackSubmitted) {
+      els.feedbackCard.hidden = false;
+    }
+  }
+  if (msg.pattern_match) {
+    state.latestPatternMatch = msg.pattern_match;
+    renderPatternMatchBanner(msg.pattern_match);
+  }
   els.metaWindows.textContent = `${state.windowsAnalyzed} ${state.windowsAnalyzed === 1 ? "window" : "windows"}`;
   els.metaChannel.textContent = msg.telephony ? "Telephony 300–3400 Hz" : "Wideband 0–8 kHz";
 
@@ -939,6 +1096,10 @@ function clearSessionState() {
   state.activeOrigSampleRate = SAMPLE_RATE;
   state.lastChallengeResult = null;
   state.lastHeatmapPayload = null;
+  state.currentAnalysisId = null;
+  state.latestPatternMatch = null;
+  renderPatternMatchBanner(null);
+  resetFeedbackUI();
 
   if (state.recordedUrl) {
     URL.revokeObjectURL(state.recordedUrl);
@@ -1872,6 +2033,10 @@ async function streamSamplesThroughWebSocket(samples, sourceName) {
   state.silenceWindows = 0;
   state.scoredSegments = [];
   state.chunksSent = 0;
+  state.currentAnalysisId = null;
+  state.latestPatternMatch = null;
+  renderPatternMatchBanner(null);
+  resetFeedbackUI();
   ws.send(JSON.stringify({ type: "reset_session" }));
 
   const winLen = SAMPLE_RATE * 2;
@@ -2077,6 +2242,10 @@ async function startMic() {
   state.windowsAnalyzed = 0;
   state.silenceWindows = 0;
   state.chunksSent = 0;
+  state.currentAnalysisId = null;
+  state.latestPatternMatch = null;
+  renderPatternMatchBanner(null);
+  resetFeedbackUI();
   state.micActive = true;
 
   if (state.wavesurfer) {
@@ -2604,6 +2773,44 @@ els.uploadDropzone.addEventListener("drop", (ev) => {
 
 els.btnIssueChallenge.addEventListener("click", issueChallenge);
 els.btnVerifyMic.addEventListener("click", recordAndVerifyChallenge);
+
+// Verdict Feedback & Pattern Memory Wiring
+if (els.btnFeedbackAccurate) {
+  els.btnFeedbackAccurate.addEventListener("click", () => submitVerdictFeedback({ accurate: true }));
+}
+if (els.btnFeedbackMissed) {
+  els.btnFeedbackMissed.addEventListener("click", () => {
+    if (els.feedbackDetailPanel) els.feedbackDetailPanel.hidden = false;
+    updateFeedbackSubmitState();
+  });
+}
+if (els.btnFeedbackCancel) {
+  els.btnFeedbackCancel.addEventListener("click", () => {
+    if (els.feedbackDetailPanel) els.feedbackDetailPanel.hidden = true;
+  });
+}
+if (els.btnActualReal) {
+  els.btnActualReal.addEventListener("click", () => {
+    state.selectedActualLabel = "real";
+    els.btnActualReal.classList.add("is-selected");
+    if (els.btnActualSpoof) els.btnActualSpoof.classList.remove("is-selected");
+    updateFeedbackSubmitState();
+  });
+}
+if (els.btnActualSpoof) {
+  els.btnActualSpoof.addEventListener("click", () => {
+    state.selectedActualLabel = "spoof";
+    els.btnActualSpoof.classList.add("is-selected");
+    if (els.btnActualReal) els.btnActualReal.classList.remove("is-selected");
+    updateFeedbackSubmitState();
+  });
+}
+if (els.feedbackConsent) {
+  els.feedbackConsent.addEventListener("change", updateFeedbackSubmitState);
+}
+if (els.btnFeedbackSubmit) {
+  els.btnFeedbackSubmit.addEventListener("click", () => submitVerdictFeedback({ accurate: false }));
+}
 
 document.addEventListener("keydown", (ev) => {
   if (ev.code !== "Space") return;

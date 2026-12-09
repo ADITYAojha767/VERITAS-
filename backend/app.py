@@ -8,15 +8,16 @@ import math
 import os
 import sys
 import tempfile
+import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 import numpy as np
-from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -24,6 +25,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from backend.pattern_memory import PatternMemoryStore, extract_acoustic_fingerprint
 from backend.report_pdf import build_forensic_pdf_bytes
 from backend.security import (
     EphemeralSandboxManager,
@@ -119,6 +121,16 @@ class ClipScoreRequest(BaseModel):
     sample_rate: int = Field(default=TARGET_SAMPLE_RATE, ge=8000, le=96000)
     telephony: bool = False
     max_windows: int = Field(default=5, ge=1, le=32)
+
+
+class VerdictFeedbackRequest(BaseModel):
+    analysis_id: str = Field(..., min_length=4, max_length=64)
+    accurate: bool
+    actual_label: Literal["real", "spoof"] | None = None
+    tag: str | None = Field(default=None, max_length=48)
+    notes: str | None = Field(default=None, max_length=160)
+    consent: bool = False
+    reviewer_token: str | None = Field(default=None, max_length=128)
 
 
 class SessionLLRAggregator:
@@ -261,6 +273,7 @@ def _combine_risk_layers(
 def create_app(
     artifacts_dir: str | Path = DEFAULT_ARTIFACTS_DIR,
     security_config: SecurityConfig | None = None,
+    pattern_store: PatternMemoryStore | None = None,
 ) -> FastAPI:
     app = FastAPI(
         title="VERITAS — Vocal Entropy & Real-time Inference Toolkit for Audio Security",
@@ -269,13 +282,14 @@ def create_app(
     sec_cfg = security_config or SecurityConfig.from_env()
     sandbox = EphemeralSandboxManager(sec_cfg.runtime_dir, ttl_seconds=sec_cfg.temp_ttl_seconds)
     rate_limiter = SlidingWindowRateLimiter()
+    memory_store = pattern_store or PatternMemoryStore.from_env()
 
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(sec_cfg.allowed_origins),
         allow_credentials=False,
         allow_methods=["GET", "HEAD", "POST", "OPTIONS"],
-        allow_headers=["Content-Type"],
+        allow_headers=["Content-Type", "X-Reviewer-Token"],
     )
 
     @app.middleware("http")
@@ -374,6 +388,7 @@ def create_app(
     app.state.security_config = sec_cfg
     app.state.sandbox = sandbox
     app.state.rate_limiter = rate_limiter
+    app.state.pattern_store = memory_store
 
     @app.api_route("/health", methods=["GET", "HEAD"])
     def health() -> JSONResponse:
@@ -396,6 +411,7 @@ def create_app(
                 "tandem_consecutive_windows": TANDEM_CONSECUTIVE_WINDOWS,
                 "silence_rms_threshold": detector.silence_rms_threshold,
                 "active_challenges": challenge_manager.active_count,
+                "pattern_memory_active": memory_store.stats(recent_limit=0)["active_patterns"],
             },
             headers={"Cache-Control": "no-store"},
         )
@@ -555,12 +571,29 @@ def create_app(
             chosen = [chosen[int(i)] for i in indices]
 
         aggregator = SessionLLRAggregator(trim_fraction=TRIM_FRACTION)
+        clip_prosody = ProsodyTracker(sample_rate=TARGET_SAMPLE_RATE)
         window_results: list[dict[str, Any]] = []
         agg_state: dict[str, Any] | None = None
+        fp_vectors: list[np.ndarray] = []
+        last_traits: list[str] = []
         for idx, (win_audio, start_s, end_s) in enumerate(chosen):
-            res = detector.predict_window(win_audio, sample_rate=sr, telephony=payload.telephony)
+            res = detector.predict_window(win_audio, sample_rate=sr, telephony=payload.telephony, return_features=True)
+            prepared_win = res.pop("_window")
+            stacked_feat = res.pop("_stacked")
             if not res["is_silence"]:
                 agg_state = aggregator.update(res["llr"])
+                l2_out = clip_prosody.update(prepared_win, sample_rate=TARGET_SAMPLE_RATE)
+                fp_vec, fp_traits = extract_acoustic_fingerprint(
+                    prepared_win,
+                    stacked_features=stacked_feat,
+                    prosody_metrics=l2_out.get("metrics"),
+                    model_risk=float(res["risk_score"]),
+                    llr=float(res["llr"]),
+                    sample_rate=TARGET_SAMPLE_RATE,
+                    telephony=payload.telephony,
+                )
+                fp_vectors.append(np.asarray(fp_vec, dtype=np.float64))
+                last_traits = fp_traits
             window_results.append(
                 {
                     "window_index": idx,
@@ -590,16 +623,38 @@ def create_app(
                 "windows": window_results,
             }
 
-        clip_risk = float(agg_state["trimmed_p_spoof"])
+        raw_clip_risk = float(agg_state["trimmed_p_spoof"])
+        if fp_vectors:
+            mean_fp = np.mean(np.vstack(fp_vectors), axis=0)
+            norm = float(np.linalg.norm(mean_fp))
+            clip_fp = [round(float(x / norm), 5) for x in mean_fp] if norm > 1e-9 else [0.0] * len(fp_vectors[0])
+        else:
+            clip_fp = []
+
+        pattern_match = memory_store.match_patterns(clip_fp, base_risk_score=raw_clip_risk)
+        clip_risk = float(pattern_match["adjusted_risk_score"]) if pattern_match["matched"] else raw_clip_risk
         verdict = "SYNTHETIC_SPOOF" if clip_risk >= calibrated_threshold else "GENUINE"
         cal_label = "synthetic_spoof" if clip_risk >= calibrated_threshold else "genuine"
         status = "high_risk" if verdict == "SYNTHETIC_SPOOF" else ("elevated_risk" if clip_risk >= calibrated_genuine_max else "trusted")
 
+        analysis_id = memory_store.cache_analysis(
+            fingerprint=clip_fp,
+            traits=last_traits,
+            predicted_label="spoof" if verdict == "SYNTHETIC_SPOOF" else ("suspicious" if status == "elevated_risk" else "real"),
+            model_risk=raw_clip_risk,
+            adjusted_risk=clip_risk,
+            llr=float(agg_state["trimmed_mean_llr"]),
+            source_type="file",
+            telephony=payload.telephony,
+        )
+
         return {
+            "analysis_id": analysis_id,
             "status": status,
             "verdict": verdict,
             "calibrated_label": cal_label,
             "is_silence": False,
+            "raw_risk_score": round(raw_clip_risk, 4),
             "risk_score": round(clip_risk, 4),
             "trimmed_mean_llr": agg_state["trimmed_mean_llr"],
             "calibrated_threshold": calibrated_threshold,
@@ -609,7 +664,39 @@ def create_app(
             "duration_sec": round(float(audio.size / sr), 3),
             "windows_evaluated": len(window_results),
             "windows": window_results,
+            "dominant_traits": last_traits,
+            "pattern_match": pattern_match,
         }
+
+    @app.post("/api/feedback")
+    def submit_verdict_feedback(
+        request: Request,
+        payload: VerdictFeedbackRequest,
+        x_reviewer_token: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        """Store consented user/reviewer verdict feedback into bounded pattern memory."""
+        _enforce_rate_limit(request, "inference", sec_cfg.inference_rpm)
+        token = payload.reviewer_token or x_reviewer_token
+        try:
+            return memory_store.record_feedback(
+                analysis_id=payload.analysis_id,
+                accurate=payload.accurate,
+                actual_label=payload.actual_label,
+                tag=payload.tag,
+                notes=payload.notes,
+                consent=payload.consent,
+                reviewer_token=token,
+                client_key=_client_key(request),
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/patterns/stats")
+    def get_pattern_memory_stats() -> dict[str, Any]:
+        """Return bounded pattern memory counts and recent sanitized failure-pattern notes."""
+        return memory_store.stats()
 
     @app.post("/api/export-report-pdf")
     def export_report_pdf(request: Request, report: dict[str, Any]) -> Response:
@@ -638,6 +725,8 @@ def create_app(
         aggregator: SessionLLRAggregator,
         chunk_index: int,
         source: str | None = None,
+        session_analysis_id: str | None = None,
+        session_fp_acc: list[np.ndarray] | None = None,
     ) -> dict[str, Any]:
         layer1 = detector.predict_window(
             window_audio,
@@ -722,30 +811,62 @@ def create_app(
         # Primary streaming verdict driven directly by trimmed_p_spoof + corroborated tandem gate
         trimmed_risk = float(agg["trimmed_p_spoof"])
         tandem_rejected = bool(agg["tandem_triggered"])
+
+        win_fp, win_traits = extract_acoustic_fingerprint(
+            prepared_win,
+            stacked_features=stacked_features,
+            prosody_metrics=layer2.get("metrics"),
+            model_risk=trimmed_risk,
+            llr=float(agg["trimmed_mean_llr"]),
+            sample_rate=TARGET_SAMPLE_RATE,
+            telephony=telephony,
+        )
+        if session_fp_acc is not None:
+            session_fp_acc.append(np.asarray(win_fp, dtype=np.float64))
+            mean_fp = np.mean(np.vstack(session_fp_acc[-32:]), axis=0)
+            norm = float(np.linalg.norm(mean_fp))
+            eval_fp = [round(float(x / norm), 5) for x in mean_fp] if norm > 1e-9 else win_fp
+        else:
+            eval_fp = win_fp
+
+        pattern_match = memory_store.match_patterns(eval_fp, base_risk_score=trimmed_risk)
+
         if tandem_rejected:
-            risk_score = round(
-                max(
-                    trimmed_risk,
-                    float(agg.get("ema_p_spoof", 0.0)),
-                    float(layer1["risk_score"]),
-                    float(agg.get("tandem_peak_p", 0.0)),
-                ),
-                4,
+            raw_score = max(
+                trimmed_risk,
+                float(agg.get("ema_p_spoof", 0.0)),
+                float(layer1["risk_score"]),
+                float(agg.get("tandem_peak_p", 0.0)),
             )
+            risk_score = round(raw_score, 4)
             status, verdict = "high_risk", "SYNTHETIC_SPOOF"
         else:
-            risk_score = round(trimmed_risk, 4)
+            raw_score = trimmed_risk
+            risk_score = float(pattern_match["adjusted_risk_score"]) if pattern_match["matched"] else round(trimmed_risk, 4)
             status, verdict = classify_verdict_band(
                 risk_score,
                 genuine_max=calibrated_genuine_max,
                 suspicious_max=calibrated_threshold,
             )
-        calibrated_verdict = "SYNTHETIC_SPOOF" if (tandem_rejected or trimmed_risk >= calibrated_threshold) else "GENUINE"
+        calibrated_verdict = "SYNTHETIC_SPOOF" if (tandem_rejected or risk_score >= calibrated_threshold) else "GENUINE"
+        active_analysis_id = memory_store.cache_analysis(
+            analysis_id=session_analysis_id,
+            fingerprint=eval_fp,
+            traits=win_traits,
+            predicted_label="spoof" if verdict == "SYNTHETIC_SPOOF" else ("suspicious" if status == "elevated_risk" else "real"),
+            model_risk=raw_score,
+            adjusted_risk=risk_score,
+            llr=float(agg["trimmed_mean_llr"]),
+            source_type="stream",
+            telephony=telephony,
+        )
         msg = {
             "type": "analysis_result",
+            "analysis_id": active_analysis_id,
             "chunk_index": chunk_index,
             "is_silence": False,
             "rms": layer1["rms"],
+            "raw_risk_score": round(raw_score, 4),
             "risk_score": risk_score,
             "status": status,
             "verdict": verdict,
@@ -753,6 +874,8 @@ def create_app(
             "calibrated_threshold": calibrated_threshold,
             "tandem_rejected": tandem_rejected,
             "telephony": telephony,
+            "dominant_traits": win_traits,
+            "pattern_match": pattern_match,
             "layer1_acoustic": {
                 "risk_score": round(layer1["risk_score"], 4),
                 "llr": layer1["llr"],
@@ -783,6 +906,8 @@ def create_app(
         window_samples = int(round(DEFAULT_WINDOW_SEC * TARGET_SAMPLE_RATE))
         chunk_counter = 0
         total_streamed_samples = 0
+        session_analysis_id = uuid.uuid4().hex[:16]
+        session_fp_acc: list[np.ndarray] = []
 
         try:
             while True:
@@ -815,6 +940,8 @@ def create_app(
                     rolling_pcm = np.zeros(0, dtype=np.float32)
                     chunk_counter = 0
                     total_streamed_samples = 0
+                    session_analysis_id = uuid.uuid4().hex[:16]
+                    session_fp_acc.clear()
                     await websocket.send_json({"type": "session_reset", "status": "ok"})
                     continue
 
@@ -841,6 +968,8 @@ def create_app(
                             continue
                         prosody.reset()
                         aggregator.reset()
+                        sample_analysis_id = uuid.uuid4().hex[:16]
+                        sample_fp_acc: list[np.ndarray] = []
                         audio, sr = load_audio(sample_path, target_sr=TARGET_SAMPLE_RATE)
                         windows = slice_sliding_windows(
                             audio,
@@ -857,6 +986,8 @@ def create_app(
                                 aggregator=aggregator,
                                 chunk_index=chunk_counter,
                                 source=sample_path.name,
+                                session_analysis_id=sample_analysis_id,
+                                session_fp_acc=sample_fp_acc,
                             )
                             result["window_sec"] = [start_s, end_s]
                             await websocket.send_json(result)
@@ -930,6 +1061,8 @@ def create_app(
                     prosody=prosody,
                     aggregator=aggregator,
                     chunk_index=chunk_counter,
+                    session_analysis_id=session_analysis_id,
+                    session_fp_acc=session_fp_acc,
                 )
                 result["window_sec"] = win_range
                 chunk_counter += 1
