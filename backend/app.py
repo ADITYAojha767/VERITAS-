@@ -262,7 +262,10 @@ def create_app(
     artifacts_dir: str | Path = DEFAULT_ARTIFACTS_DIR,
     security_config: SecurityConfig | None = None,
 ) -> FastAPI:
-    app = FastAPI(title="VERITAS Voice Authentication API", version="0.3.0")
+    app = FastAPI(
+        title="VERITAS — Vocal Entropy & Real-time Inference Toolkit for Audio Security",
+        version="0.3.0",
+    )
     sec_cfg = security_config or SecurityConfig.from_env()
     sandbox = EphemeralSandboxManager(sec_cfg.runtime_dir, ttl_seconds=sec_cfg.temp_ttl_seconds)
     rate_limiter = SlidingWindowRateLimiter()

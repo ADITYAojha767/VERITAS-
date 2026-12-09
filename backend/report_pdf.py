@@ -88,7 +88,7 @@ class _VeritasPDF(FPDF):
         self.cell(
             0,
             6,
-            f"VERITAS Voice Authentication Architecture  |  Forensic Audit Report  |  Page {self.page_no()}",
+            f"VERITAS - Vocal Entropy & Real-time Inference Toolkit for Audio Security  |  Page {self.page_no()}",
             align="C",
         )
 
