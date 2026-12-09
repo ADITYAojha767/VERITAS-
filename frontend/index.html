@@ -125,6 +125,10 @@
           <p class="verdict-note" id="explain-summary">
             Record live audio or upload a clip to verify voice authenticity.
           </p>
+          <div class="pattern-match-note" id="pattern-match-note" hidden>
+            <span class="pattern-match-badge" id="pattern-match-badge">Pattern Memory</span>
+            <span class="pattern-match-text" id="pattern-match-text"></span>
+          </div>
         </div>
         <div class="verdict-meta">
           <div class="verdict-pills">
@@ -134,6 +138,55 @@
           </div>
           <div class="verdict-actions">
             <button id="btn-copy-summary" class="btn btn-secondary btn-sm veritas-pressable" type="button" disabled>Copy Summary</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Human-in-the-Loop Verdict Feedback & Pattern Memory Bar -->
+      <section class="card feedback-card" id="feedback-card" hidden>
+        <div class="feedback-bar">
+          <div class="feedback-prompt-group">
+            <span class="feedback-prompt">How accurate was this verdict?</span>
+            <span class="meta-pill" id="pattern-stats-pill">Memory: 0 active</span>
+          </div>
+          <div class="feedback-actions" id="feedback-actions">
+            <button id="btn-feedback-accurate" class="btn btn-secondary btn-sm veritas-pressable" type="button">Accurate</button>
+            <button id="btn-feedback-missed" class="btn btn-ghost btn-sm veritas-pressable" type="button">Missed the mark</button>
+            <span class="feedback-status" id="feedback-status" hidden></span>
+          </div>
+        </div>
+
+        <div class="feedback-detail-panel" id="feedback-detail-panel" hidden>
+          <div class="feedback-row">
+            <span class="feedback-field-label">What was this audio actually?</span>
+            <div class="feedback-label-toggle" role="group" aria-label="Actual Audio Label">
+              <button type="button" id="btn-actual-real" class="btn btn-ghost btn-sm feedback-choice" data-label="real">Actually Real</button>
+              <button type="button" id="btn-actual-spoof" class="btn btn-ghost btn-sm feedback-choice" data-label="spoof">Actually Spoof / AI</button>
+            </div>
+          </div>
+
+          <div class="feedback-inputs">
+            <select id="feedback-tag" class="feedback-input" aria-label="Failure tag">
+              <option value="tts_clone">tts_clone</option>
+              <option value="voice_conversion">voice_conversion</option>
+              <option value="noisy_mic">noisy_mic</option>
+              <option value="phone_call">phone_call</option>
+              <option value="accent_or_compression">accent_or_compression</option>
+              <option value="hard_case">other / hard_case</option>
+            </select>
+            <input id="feedback-notes" class="feedback-input feedback-notes-input" type="text" maxlength="160" placeholder="Optional short note (no private info)" />
+            <input id="feedback-reviewer-token" class="feedback-input feedback-token-input" type="password" maxlength="128" placeholder="Reviewer key (optional)" autocomplete="off" />
+          </div>
+
+          <div class="feedback-submit-row">
+            <label class="feedback-consent-label" for="feedback-consent">
+              <input id="feedback-consent" type="checkbox" />
+              <span>Save anonymized acoustic pattern to improve future detection</span>
+            </label>
+            <div class="feedback-submit-actions">
+              <button type="button" id="btn-feedback-cancel" class="btn btn-ghost btn-sm">Cancel</button>
+              <button type="button" id="btn-feedback-submit" class="btn btn-primary btn-sm" disabled>Save Feedback</button>
+            </div>
           </div>
         </div>
       </section>
